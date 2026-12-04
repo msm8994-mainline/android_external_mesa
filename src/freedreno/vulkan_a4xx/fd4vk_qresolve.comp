@@ -1,0 +1,30 @@
+#version 450
+/* Occlusion query results: add up the per-tile sample count deltas of a
+ * render pass into the query, optionally marking it available. */
+layout(local_size_x = 1) in;
+layout(set = 0, binding = 0) readonly buffer S { uint s[]; };
+layout(set = 0, binding = 1) buffer D { uint d[]; };
+layout(push_constant) uniform P {
+	uint src_byte; uint dst_byte; uint ntiles; uint stride;
+	uint start_off; uint end_off; uint final;
+};
+
+void main()
+{
+	uint lo = 0u, hi = 0u;
+	for (uint t = 0u; t < ntiles; t++) {
+		uint base = (src_byte + t * stride) / 4u;
+		uint delta = s[base + end_off / 4u] - s[base + start_off / 4u];
+		uint c;
+		lo = uaddCarry(lo, delta, c);
+		hi += c;
+	}
+	uint i = dst_byte / 4u;
+	uint c;
+	d[i] = uaddCarry(d[i], lo, c);
+	d[i + 1u] += hi + c;
+	if (final != 0u) {
+		d[i + 2u] = 1u;
+		d[i + 3u] = 0u;
+	}
+}

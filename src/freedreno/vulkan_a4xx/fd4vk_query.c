@@ -266,7 +266,11 @@ fd4vk_CmdBeginQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool _pool,
                               uint32_t query, VkQueryControlFlags flags,
                               uint32_t index)
 {
-   /* Results are written at the end */
+   VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(fd4vk_query_pool, pool, _pool);
+
+   if (pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION)
+      fd4vk_cmd_occlusion_begin(cmd, pool->bo, QUERY_RESULT(query));
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -276,8 +280,10 @@ fd4vk_CmdEndQueryIndexedEXT(VkCommandBuffer commandBuffer, VkQueryPool _pool,
    VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(fd4vk_query_pool, pool, _pool);
 
-   /* TODO: sample counts from RB_SAMPLE_COUNT_CONTROL per tile; for now
-    * the query reports no samples */
+   if (pool->vk.query_type == VK_QUERY_TYPE_OCCLUSION) {
+      fd4vk_cmd_occlusion_end(cmd, pool->bo, QUERY_RESULT(query));
+      return;
+   }
    const uint32_t one[2] = { 1, 0 };
    emit_write_after_idle(cmd, pool->bo, QUERY_AVAIL(query), one, 2);
 }

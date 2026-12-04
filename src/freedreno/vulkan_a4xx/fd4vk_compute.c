@@ -30,6 +30,7 @@
 
 #include "fd4vk_copy_spv.h"
 #include "fd4vk_fill_spv.h"
+#include "fd4vk_qresolve_spv.h"
 
 #include "a4xx/fd4_format.h"
 
@@ -1018,7 +1019,10 @@ emit_consts(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
    const struct ir3_const_state *cs = ir3_const_state(v);
    const struct ir3_ubo_analysis_state *state = &cs->ubo_state;
    struct fd4vk_descriptor ubos[64];
-   uint32_t num_ubos = MIN2(cs->num_ubos, ARRAY_SIZE(ubos));
+   /* Ranges ir3 moved into the const file can come from any UBO, while
+    * num_ubos only counts those still read through pointers */
+   uint32_t num_ubos = MIN2(MAX2(cs->num_ubos, pipeline->ubo_count + 1),
+                            ARRAY_SIZE(ubos));
 
    if (pipeline->has_push &&
        ir3_const_can_upload(&cs->allocs, IR3_CONST_ALLOC_PUSH_CONSTS,
@@ -1043,27 +1047,49 @@ emit_consts(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
       if (idx >= num_ubos || !ubos[idx].bo || 16 * v->constlen <= r->offset)
          continue;
 
-      uint32_t size = MIN2(r->end - r->start, 16 * v->constlen - r->offset);
+      uint32_t size = align(MIN2(r->end - r->start, 16 * v->constlen - r->offset), 64);
       uint64_t src = ubos[idx].offset + r->start;
-      /* Whole vec4 groups, without reading past the buffer object */
-      size = MIN2(align(size, 64), (fd_bo_size(ubos[idx].bo) - src) & ~63u);
-      if (!size)
+      struct fd_bo *src_bo = ubos[idx].bo;
+      uint64_t bo_size = fd_bo_size(src_bo);
+
+      /* Loads go in groups of 4 vec4s. Near the end of the buffer object,
+       * copy what there is into upload space first rather than read past
+       * it (or skip the load and leave stale constants). */
+      if (src >= bo_size)
          continue;
+      if (src + size > bo_size) {
+         struct fd_bo *ubo;
+         uint32_t uoff;
+         uint32_t *map = fd4vk_cmd_upload(cmd, size, 64, &ubo, &uoff);
+         if (!map)
+            continue;
+         memset(map, 0, size);
+         uint32_t dwords = MIN2(MIN2(size, bo_size - src) / 4, 128);
+         for (uint32_t d = 0; d < dwords; d++) {
+            OUT_PKT3(ring, CP_MEM_TO_MEM, 3);
+            OUT_RING(ring, 0);
+            OUT_RELOC(ring, ubo, uoff + 4 * d, 0, 0);
+            OUT_RELOC(ring, src_bo, src + 4 * d, 0, 0);
+         }
+         OUT_PKT3(ring, CP_WAIT_FOR_IDLE, 1);
+         OUT_RING(ring, 0);
+         src_bo = ubo;
+         src = uoff;
+      }
 
       OUT_PKT3(ring, CP_LOAD_STATE4, 2);
       OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(r->offset / 16) |
                         CP_LOAD_STATE4_0_STATE_SRC(SS4_INDIRECT) |
                         CP_LOAD_STATE4_0_STATE_BLOCK(sb) |
                         CP_LOAD_STATE4_0_NUM_UNIT(size / 16));
-      OUT_RELOC(ring, ubos[idx].bo, src,
-                CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS), 0);
+      OUT_RELOC(ring, src_bo, src, CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS), 0);
    }
 
-   if (num_ubos &&
+   if (cs->num_ubos &&
        ir3_const_can_upload(&cs->allocs, IR3_CONST_ALLOC_UBO_PTRS,
                             v->constlen)) {
       uint32_t base = cs->allocs.consts[IR3_CONST_ALLOC_UBO_PTRS].offset_vec4;
-      uint32_t anum = align(num_ubos, 4);
+      uint32_t anum = align(cs->num_ubos, 4);
 
       OUT_PKT3(ring, CP_LOAD_STATE4, 2 + anum);
       OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(base) |
@@ -1073,7 +1099,7 @@ emit_consts(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
       OUT_RING(ring, CP_LOAD_STATE4_1_EXT_SRC_ADDR(0) |
                         CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
       for (uint32_t i = 0; i < anum; i++) {
-         if (i < num_ubos && ubos[i].bo)
+         if (i < cs->num_ubos && ubos[i].bo)
             OUT_RELOC(ring, ubos[i].bo, ubos[i].offset, 0, 0);
          else
             OUT_RING(ring, 0);
@@ -1426,7 +1452,7 @@ emit_dispatch_full(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline
    uint32_t ssbo_count = MIN2(pipeline->ssbo_count, FD4VK_MAX_SSBOS);
    struct fd_ringbuffer *ring = fd4vk_cs_reserve(
       cmd, 640 + 4 * v->imm_state.count + 6 * ssbo_count +
-              4 * pipeline->ubo_count + 4 * IR3_MAX_UBO_PUSH_RANGES +
+              4 * pipeline->ubo_count + 24 * IR3_MAX_UBO_PUSH_RANGES + 700 +
               2 * FD4VK_MAX_TEX + 8 * (pipeline->tex_count + v->tg4.count) +
               24 * pipeline->img_count);
    if (!ring)
@@ -1570,7 +1596,7 @@ meta_init_locked(struct fd4vk_device *device)
    VkDevice _device = fd4vk_device_to_handle(device);
    VkResult result;
 
-   if (device->fill_pipeline)
+   if (device->qresolve_pipeline)
       return VK_SUCCESS;
 
    if (!device->meta_set_layout) {
@@ -1611,8 +1637,15 @@ meta_init_locked(struct fd4vk_device *device)
          return result;
    }
 
-   return meta_pipeline(device, fd4vk_fill_spv, sizeof(fd4vk_fill_spv),
-                        &device->fill_pipeline);
+   if (!device->fill_pipeline) {
+      result = meta_pipeline(device, fd4vk_fill_spv, sizeof(fd4vk_fill_spv),
+                             &device->fill_pipeline);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   return meta_pipeline(device, fd4vk_qresolve_spv, sizeof(fd4vk_qresolve_spv),
+                        &device->qresolve_pipeline);
 }
 
 static bool
@@ -1641,6 +1674,7 @@ fd4vk_meta_finish(struct fd4vk_device *device)
 
    fd4vk_DestroyPipeline(_device, device->copy_pipeline, NULL);
    fd4vk_DestroyPipeline(_device, device->fill_pipeline, NULL);
+   fd4vk_DestroyPipeline(_device, device->qresolve_pipeline, NULL);
    if (device->meta_layout)
       device->vk.dispatch_table.DestroyPipelineLayout(_device,
                                                       device->meta_layout, NULL);
@@ -1720,6 +1754,38 @@ meta_fill_rows(struct fd4vk_cmd_buffer *cmd, const struct fd4vk_rows *dst,
 
    emit_dispatch(cmd, fill, NULL, ssbos, NULL, push, 0, 0, 0,
                  DIV_ROUND_UP(dwords, 64), rows, layers);
+}
+
+void
+fd4vk_meta_query_resolve(struct fd4vk_cmd_buffer *cmd, struct fd_bo *src,
+                         uint64_t src_offset, uint32_t ntiles, uint32_t stride,
+                         uint32_t start_off, uint32_t end_off,
+                         struct fd_bo *dst, uint64_t dst_offset, bool final)
+{
+   struct fd4vk_pipeline *copy, *fill;
+
+   if (!meta_get(cmd, &copy, &fill))
+      return;
+
+   struct fd4vk_pipeline *pipeline =
+      fd4vk_pipeline_from_handle(cmd->device->qresolve_pipeline);
+   uint32_t src_rem = src_offset & 63, dst_rem = dst_offset & 63;
+   struct fd4vk_descriptor ssbos[2] = {
+      { src, src_offset - src_rem, align(src_rem + ntiles * stride, 4) + 4 },
+      { dst, dst_offset - dst_rem, dst_rem + 16 },
+   };
+   uint32_t push[16] = {
+      src_rem, dst_rem, ntiles, stride, start_off, end_off, final,
+   };
+
+   struct fd_ringbuffer *ring = fd4vk_cs_reserve(cmd, 8);
+   if (ring) {
+      OUT_PKT3(ring, CP_EVENT_WRITE, 1);
+      OUT_RING(ring, CACHE_FLUSH);
+      OUT_PKT3(ring, CP_WAIT_FOR_IDLE, 1);
+      OUT_RING(ring, 0);
+   }
+   emit_dispatch(cmd, pipeline, NULL, ssbos, NULL, push, 0, 0, 0, 1, 1, 1);
 }
 
 static void
@@ -1884,7 +1950,11 @@ fd4vk_CmdCopyImage2(VkCommandBuffer commandBuffer,
       uint32_t rows =
          DIV_ROUND_UP(extent.height, util_format_get_blockheight(sfmt));
 
-      meta_copy_rows(cmd, &s, &d, row_bytes, rows, MIN2(sl, dl));
+      /* 2D layers <-> 3D slices: the 2D side has the count */
+      bool s3 = src->vk.image_type == VK_IMAGE_TYPE_3D;
+      bool d3 = dst->vk.image_type == VK_IMAGE_TYPE_3D;
+      uint32_t layers = s3 == d3 ? MIN2(sl, dl) : s3 ? dl : sl;
+      meta_copy_rows(cmd, &s, &d, row_bytes, rows, layers);
    }
 }
 

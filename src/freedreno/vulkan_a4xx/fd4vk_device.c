@@ -22,6 +22,7 @@ static const struct vk_instance_extension_table fd4vk_instance_extensions = {
    .KHR_get_physical_device_properties2 = true,
    .KHR_external_fence_capabilities = true,
    .KHR_external_semaphore_capabilities = true,
+   .KHR_external_memory_capabilities = true,
 };
 
 /* Instance */
@@ -232,9 +233,9 @@ fd4vk_get_properties(struct fd4vk_physical_device *pdev,
       .storageImageSampleCounts = VK_SAMPLE_COUNT_1_BIT,
       .maxSampleMaskWords = 1,
       .discreteQueuePriorities = 2,
-      .pointSizeRange = { 1.0f, 64.0f },
+      .pointSizeRange = { 1.0f, 4092.0f },
       .lineWidthRange = { 1.0f, 1.0f },
-      .pointSizeGranularity = 1.0f,
+      .pointSizeGranularity = 0.0625f,
       .lineWidthGranularity = 0.0f,
       .optimalBufferCopyOffsetAlignment = 64,
       .optimalBufferCopyRowPitchAlignment = 64,
@@ -552,6 +553,64 @@ fd4vk_AllocateMemory(VkDevice _device,
    }
 
    *pMem = fd4vk_device_memory_to_handle(mem);
+   return VK_SUCCESS;
+}
+
+/* External memory: dma-bufs (opaque fds are dma-bufs too) */
+static const VkExternalMemoryProperties fd4vk_dmabuf_props = {
+   .externalMemoryFeatures = VK_EXTERNAL_MEMORY_FEATURE_EXPORTABLE_BIT |
+                             VK_EXTERNAL_MEMORY_FEATURE_IMPORTABLE_BIT,
+   .exportFromImportedHandleTypes =
+      VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+      VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+   .compatibleHandleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT |
+                            VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+};
+
+bool
+fd4vk_external_memory_props(VkExternalMemoryHandleTypeFlagBits type,
+                            VkExternalMemoryProperties *props)
+{
+   if (type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT ||
+       type == VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT) {
+      *props = fd4vk_dmabuf_props;
+      return true;
+   }
+   *props = (VkExternalMemoryProperties) {
+      .compatibleHandleTypes = type,
+   };
+   return false;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_GetPhysicalDeviceExternalBufferProperties(
+   VkPhysicalDevice physicalDevice,
+   const VkPhysicalDeviceExternalBufferInfo *pInfo,
+   VkExternalBufferProperties *pProps)
+{
+   fd4vk_external_memory_props(pInfo->handleType,
+                               &pProps->externalMemoryProperties);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+fd4vk_GetMemoryFdKHR(VkDevice _device, const VkMemoryGetFdInfoKHR *pInfo,
+                     int *pFd)
+{
+   VK_FROM_HANDLE(fd4vk_device, device, _device);
+   VK_FROM_HANDLE(fd4vk_device_memory, mem, pInfo->memory);
+   int fd = fd_bo_dmabuf(mem->bo);
+   if (fd < 0)
+      return vk_error(device, VK_ERROR_TOO_MANY_OBJECTS);
+   *pFd = fd;
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+fd4vk_GetMemoryFdPropertiesKHR(VkDevice _device,
+                               VkExternalMemoryHandleTypeFlagBits handleType,
+                               int fd, VkMemoryFdPropertiesKHR *pProps)
+{
+   pProps->memoryTypeBits = 1;
    return VK_SUCCESS;
 }
 

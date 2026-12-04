@@ -9,6 +9,9 @@
 
 #include "fd4vk_private.h"
 
+#include "util/half_float.h"
+#include "util/u_math.h"
+#include "a4xx.xml.h"
 #include "adreno_common.xml.h"
 #include "adreno_pm4.xml.h"
 
@@ -313,11 +316,17 @@ fd4vk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                           const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
-   struct fd_ringbuffer *ring = fd4vk_cs_reserve(cmd, 2);
+   struct fd_ringbuffer *ring = fd4vk_cs_reserve(cmd, 10);
 
+   /* Drain, write back the caches and drop stale UCHE lines */
    if (ring) {
+      OUT_PKT3(ring, CP_EVENT_WRITE, 1);
+      OUT_RING(ring, CACHE_FLUSH);
       OUT_PKT3(ring, CP_WAIT_FOR_IDLE, 1);
       OUT_RING(ring, 0);
+      OUT_PKT0(ring, REG_A4XX_UCHE_INVALIDATE0, 2);
+      OUT_RING(ring, 0x00000000);
+      OUT_RING(ring, 0x00000012);
    }
 }
 

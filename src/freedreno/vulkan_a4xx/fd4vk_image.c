@@ -223,8 +223,17 @@ fd4vk_GetPhysicalDeviceImageFormatProperties2(
    p->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
    p->maxResourceSize = 1ull << 31;
 
+   const VkPhysicalDeviceExternalImageFormatInfo *ext_info =
+      vk_find_struct_const(info->pNext, PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
    vk_foreach_struct(ext, pImageFormatProperties->pNext) {
       switch (ext->sType) {
+      case VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES:
+         if (ext_info && ext_info->handleType &&
+             !fd4vk_external_memory_props(
+                ext_info->handleType,
+                &((VkExternalImageFormatProperties *)ext)->externalMemoryProperties))
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+         break;
       case VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES:
          ((VkSamplerYcbcrConversionImageFormatProperties *)ext)
             ->combinedImageSamplerDescriptorCount = 1;

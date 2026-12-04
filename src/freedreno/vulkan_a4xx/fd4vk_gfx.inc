@@ -12,6 +12,9 @@
 #include "fd4vk_restore_f_spv.h"
 #include "fd4vk_restore_u_spv.h"
 #include "fd4vk_restore_i_spv.h"
+#include "fd4vk_blit_f_spv.h"
+#include "fd4vk_blit_u_spv.h"
+#include "fd4vk_blit_i_spv.h"
 
 #define CONDREG(r, val) COND((r) != regid(63, 0), (val))
 
@@ -1202,7 +1205,8 @@ draw_begin(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline **pipeline,
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return NULL;
    }
-   return fd4vk_cs_reserve(cmd, 2400 + 4 * ((*vp)->imm_state.count +
+   return fd4vk_cs_reserve(cmd, 2400 + 48 * IR3_MAX_UBO_PUSH_RANGES + 1400 +
+                                   4 * ((*vp)->imm_state.count +
                                             (*fp)->imm_state.count) +
                                    16 * ((*pipeline)->tex_count +
                                          (*pipeline)->img_count) +
@@ -1410,10 +1414,18 @@ gfx_meta_get(struct fd4vk_cmd_buffer *cmd)
       { fd4vk_restore_u_spv, sizeof(fd4vk_restore_u_spv) },
       { fd4vk_restore_i_spv, sizeof(fd4vk_restore_i_spv) },
    };
+   static const struct { const uint32_t *code; size_t size; } blit[3] = {
+      { fd4vk_blit_f_spv, sizeof(fd4vk_blit_f_spv) },
+      { fd4vk_blit_u_spv, sizeof(fd4vk_blit_u_spv) },
+      { fd4vk_blit_i_spv, sizeof(fd4vk_blit_i_spv) },
+   };
    for (unsigned i = 0; i < 3 && result == VK_SUCCESS; i++) {
       if (!device->restore_pipeline[i])
          result = gfx_meta_pipeline(device, restore[i].code, restore[i].size,
                                     &device->restore_pipeline[i]);
+      if (result == VK_SUCCESS && !device->blit_pipeline[i])
+         result = gfx_meta_pipeline(device, blit[i].code, blit[i].size,
+                                    &device->blit_pipeline[i]);
    }
    simple_mtx_unlock(&device->meta_lock);
 
@@ -1428,8 +1440,10 @@ fd4vk_gfx_meta_finish(struct fd4vk_device *device)
    VkDevice _device = fd4vk_device_to_handle(device);
 
    fd4vk_DestroyPipeline(_device, device->clear_pipeline, NULL);
-   for (unsigned i = 0; i < 3; i++)
+   for (unsigned i = 0; i < 3; i++) {
       fd4vk_DestroyPipeline(_device, device->restore_pipeline[i], NULL);
+      fd4vk_DestroyPipeline(_device, device->blit_pipeline[i], NULL);
+   }
    if (device->gfx_meta_layout)
       device->vk.dispatch_table.DestroyPipelineLayout(
          _device, device->gfx_meta_layout, NULL);
@@ -1437,6 +1451,98 @@ fd4vk_gfx_meta_finish(struct fd4vk_device *device)
       vk_descriptor_set_layout_unref(
          &device->vk,
          vk_descriptor_set_layout_from_handle(device->gfx_meta_set_layout));
+}
+
+/* Occlusion queries */
+
+/* Sample the counters to the tile's sample area + k * 128, as
+ * occlusion_get_sample() in fd4_query.c */
+static void
+emit_occlusion_sample(struct fd4vk_cmd_buffer *cmd, uint32_t k)
+{
+   struct fd_ringbuffer *ring = fd4vk_cs_reserve(cmd, 16);
+   if (!ring)
+      return;
+
+   OUT_PKT3(ring, CP_SET_CONSTANT, 3);
+   OUT_RING(ring, ((0x4 << 16) | (REG_A4XX_RB_SAMPLE_COUNT_CONTROL - 0x2000)) |
+                     0x80000000);
+   OUT_RING(ring, REG_AXXX_CP_SCRATCH_REG4);
+   OUT_RING(ring, A4XX_RB_SAMPLE_COUNT_CONTROL_COPY | (k * 128));
+
+   OUT_PKT3(ring, CP_DRAW_INDX_OFFSET, 3);
+   OUT_RING(ring, draw_initiator(DI_PT_POINTLIST_PSIZE, DI_SRC_SEL_AUTO_INDEX, 4));
+   OUT_RING(ring, 1);
+   OUT_RING(ring, 0);
+
+   OUT_PKT3(ring, CP_EVENT_WRITE, 1);
+   OUT_RING(ring, ZPASS_DONE);
+}
+
+static void
+occlusion_pass_start(struct fd4vk_cmd_buffer *cmd, struct fd_bo *bo,
+                     uint32_t offset)
+{
+   struct fd4vk_gfx_state *g = &cmd->gfx_state;
+
+   if (g->occ_count == ARRAY_SIZE(g->occ))
+      return;
+   g->occ[g->occ_count++] = (typeof(g->occ[0])) {
+      .bo = bo, .offset = offset, .start = g->sample_count, .end = -1,
+   };
+   emit_occlusion_sample(cmd, g->sample_count++);
+}
+
+static void
+occlusion_pass_end(struct fd4vk_cmd_buffer *cmd, bool final)
+{
+   struct fd4vk_gfx_state *g = &cmd->gfx_state;
+
+   for (unsigned i = 0; i < g->occ_count; i++) {
+      if (g->occ[i].end < 0) {
+         g->occ[i].end = g->sample_count;
+         g->occ[i].final = final;
+         emit_occlusion_sample(cmd, g->sample_count++);
+      }
+   }
+}
+
+void
+fd4vk_cmd_occlusion_begin(struct fd4vk_cmd_buffer *cmd, struct fd_bo *bo,
+                          uint32_t offset)
+{
+   struct fd4vk_gfx_state *g = &cmd->gfx_state;
+
+   g->active_occ.bo = bo;
+   g->active_occ.offset = offset;
+   g->active_occ.active = true;
+   if (g->rendering)
+      occlusion_pass_start(cmd, bo, offset);
+}
+
+void
+fd4vk_cmd_occlusion_end(struct fd4vk_cmd_buffer *cmd, struct fd_bo *bo,
+                        uint32_t offset)
+{
+   struct fd4vk_gfx_state *g = &cmd->gfx_state;
+
+   g->active_occ.active = false;
+   if (g->rendering) {
+      /* Available once the pass's results are added up */
+      occlusion_pass_end(cmd, true);
+   } else {
+      struct fd_ringbuffer *ring = fd4vk_cs_reserve(cmd, 12);
+      if (!ring)
+         return;
+      OUT_PKT3(ring, CP_EVENT_WRITE, 1);
+      OUT_RING(ring, CACHE_FLUSH);
+      OUT_PKT3(ring, CP_WAIT_FOR_IDLE, 1);
+      OUT_RING(ring, 0);
+      OUT_PKT3(ring, CP_MEM_WRITE, 3);
+      OUT_RELOC(ring, bo, offset + 8, 0, 0);
+      OUT_RING(ring, 1);
+      OUT_RING(ring, 0);
+   }
 }
 
 /* Render passes */
@@ -1578,6 +1684,10 @@ fd4vk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    cmd->ring = NULL;
    cmd->cur_chunks = &g->pass_chunks;
    g->rendering = true;
+   g->sample_count = 0;
+   g->occ_count = 0;
+   if (g->active_occ.active)
+      occlusion_pass_start(cmd, g->active_occ.bo, g->active_occ.offset);
 }
 
 /* MRT setup of a tile, as emit_mrt(): attachments at their GMEM bases */
@@ -1902,6 +2012,9 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
 
    if (!g->rendering)
       return;
+
+   /* A query going on past the pass ends its samples here */
+   occlusion_pass_end(cmd, false);
    g->rendering = false;
 
    /* Back to the main command stream */
@@ -1949,6 +2062,18 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
    OUT_PKT0(ring, REG_A4XX_PC_VSTREAM_CONTROL, 1);
    OUT_RING(ring, 0);
 
+   /* Per-tile occlusion sample areas */
+   struct fd_bo *samples_bo = NULL;
+   uint32_t samples_off = 0, samples_stride = g->sample_count * 128;
+   if (g->sample_count) {
+      uint8_t *map = fd4vk_cmd_upload(cmd, samples_stride * gmem.nbins_x *
+                                              gmem.nbins_y,
+                                      128, &samples_bo, &samples_off);
+      if (!map)
+         goto out;
+      memset(map, 0, samples_stride * gmem.nbins_x * gmem.nbins_y);
+   }
+
    VkClearColorValue colors[FD4VK_MAX_RTS];
    uint32_t clear_mask = 0;
    for (unsigned i = 0; i < g->color_count; i++) {
@@ -1989,6 +2114,15 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
 
          emit_tile_depth(ring, g, gmem.bin_w);
 
+         if (samples_bo) {
+            OUT_PKT3(ring, CP_WAIT_FOR_IDLE, 1);
+            OUT_RING(ring, 0);
+            OUT_PKT0(ring, REG_AXXX_CP_SCRATCH_REG4, 1);
+            OUT_RELOC(ring, samples_bo,
+                      samples_off + (ty * gmem.nbins_x + tx) * samples_stride,
+                      0, 0);
+         }
+
          OUT_PKT3(ring, CP_SET_BIN, 3);
          OUT_RING(ring, 0x00000000);
          OUT_RING(ring, CP_SET_BIN_1_X1(x1) | CP_SET_BIN_1_Y1(y1));
@@ -1996,9 +2130,11 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
 
          OUT_PKT0(ring, REG_A4XX_RB_BIN_OFFSET, 1);
          OUT_RING(ring, A4XX_RB_BIN_OFFSET_X(x1) | A4XX_RB_BIN_OFFSET_Y(y1));
+         /* Only the render area: tiles start aligned, and their resolves
+          * must not write the pixels around it */
          OUT_PKT0(ring, REG_A4XX_GRAS_SC_SCREEN_SCISSOR_TL, 2);
-         OUT_RING(ring, A4XX_GRAS_SC_SCREEN_SCISSOR_TL_X(x1) |
-                           A4XX_GRAS_SC_SCREEN_SCISSOR_TL_Y(y1));
+         OUT_RING(ring, A4XX_GRAS_SC_SCREEN_SCISSOR_TL_X(MAX2(x1, g->area.offset.x)) |
+                           A4XX_GRAS_SC_SCREEN_SCISSOR_TL_Y(MAX2(y1, g->area.offset.y)));
          OUT_RING(ring, A4XX_GRAS_SC_SCREEN_SCISSOR_BR_X(x2) |
                            A4XX_GRAS_SC_SCREEN_SCISSOR_BR_Y(y2));
          OUT_PKT0(ring, REG_A4XX_RB_MODE_CONTROL, 1);
@@ -2119,6 +2255,16 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
       OUT_RING(ring, 0);
    }
 
+   /* Add up the occlusion samples */
+   for (unsigned i = 0; samples_bo && i < g->occ_count; i++) {
+      if (g->occ[i].end < 0)
+         continue;
+      fd4vk_meta_query_resolve(cmd, samples_bo, samples_off,
+                               gmem.nbins_x * gmem.nbins_y, samples_stride,
+                               g->occ[i].start * 128, g->occ[i].end * 128,
+                               g->occ[i].bo, g->occ[i].offset, g->occ[i].final);
+   }
+
 out:
    /* The pass chunks stay alive with the command buffer */
    list_splicetail(&g->pass_chunks, &cmd->retired_chunks);
@@ -2169,4 +2315,168 @@ fd4vk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t count,
       emit_gmem_clear(cmd, ring, fb_w, fb_h, pRects[r].rect, cmask, colors, zs,
                       depth, stencil);
    }
+}
+
+/* Blits and resolves */
+
+static void
+blit_layer(struct fd4vk_cmd_buffer *cmd, struct fd4vk_image *src,
+           uint32_t src_level, uint32_t src_layer, struct fd4vk_image *dst,
+           uint32_t dst_level, uint32_t dst_layer, const VkOffset3D *so,
+           const VkOffset3D *dofs, VkFilter filter)
+{
+   struct fd4vk_gfx_state *g = &cmd->gfx_state;
+   const VkComponentMapping identity = { 0 };
+   struct fd4vk_image_view sview, dview;
+   enum pipe_format dfmt = vk_format_to_pipe_format(dst->vk.format);
+   unsigned kind = util_format_is_pure_uint(dfmt) ? 1
+                   : util_format_is_pure_sint(dfmt) ? 2 : 0;
+
+   memset(&sview, 0, sizeof(sview));
+   memset(&dview, 0, sizeof(dview));
+   fd4vk_image_view_init(&sview, src, VK_IMAGE_VIEW_TYPE_2D, src->vk.format,
+                         VK_IMAGE_ASPECT_COLOR_BIT, src_level, 1, src_layer, 1,
+                         &identity);
+   fd4vk_image_view_init(&dview, dst, VK_IMAGE_VIEW_TYPE_2D, dst->vk.format,
+                         VK_IMAGE_ASPECT_COLOR_BIT, dst_level, 1, dst_layer, 1,
+                         &identity);
+   dview.vk.format = dst->vk.format;
+   dview.vk.base_mip_level = dst_level;
+   dview.image = dst;
+
+   int32_t dx0 = MIN2(dofs[0].x, dofs[1].x), dx1 = MAX2(dofs[0].x, dofs[1].x);
+   int32_t dy0 = MIN2(dofs[0].y, dofs[1].y), dy1 = MAX2(dofs[0].y, dofs[1].y);
+   if (dx1 <= dx0 || dy1 <= dy0)
+      return;
+
+   VkRenderingAttachmentInfo att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = fd4vk_image_view_to_handle(&dview),
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   VkRenderingInfo ri = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = { { dx0, dy0 }, { dx1 - dx0, dy1 - dy0 } },
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &att,
+   };
+   fd4vk_CmdBeginRendering(fd4vk_cmd_buffer_to_handle(cmd), &ri);
+
+   struct fd4vk_pipeline *pipeline =
+      fd4vk_pipeline_from_handle(cmd->device->blit_pipeline[kind]);
+   struct fd_ringbuffer *ring = fd4vk_cs_reserve(cmd, 2400);
+   if (ring) {
+      uint32_t fb_w = dx1, fb_h = dy1;
+      struct fd4vk_mrt mrt = { .format = dfmt, .decode_srgb = true };
+      emit_program(ring, pipeline->vs, pipeline->fs, 1, &mrt, false);
+      emit_internal_state(ring, fb_w, fb_h, 0xf, 0xf);
+
+      bool linear = filter == VK_FILTER_LINEAR && !kind;
+      struct fd4vk_sampler samp = {
+         .samp = {
+            A4XX_TEX_SAMP_0_XY_MAG(linear ? A4XX_TEX_LINEAR : A4XX_TEX_NEAREST) |
+               A4XX_TEX_SAMP_0_XY_MIN(linear ? A4XX_TEX_LINEAR : A4XX_TEX_NEAREST) |
+               A4XX_TEX_SAMP_0_WRAP_S(A4XX_TEX_CLAMP_TO_EDGE) |
+               A4XX_TEX_SAMP_0_WRAP_T(A4XX_TEX_CLAMP_TO_EDGE) |
+               A4XX_TEX_SAMP_0_WRAP_R(A4XX_TEX_CLAMP_TO_EDGE),
+            0,
+         },
+      };
+      struct fd4vk_bound bound;
+      memset(&bound, 0, sizeof(bound));
+      bound.tex[0].iview = &sview;
+      bound.samp[0] = &samp;
+      emit_textures(cmd, ring, SB4_FS_TEX, REG_A4XX_TPL1_TP_FS_BORDER_COLOR_BASE_ADDR,
+                    pipeline->fs, pipeline, &bound);
+
+      /* uv = fragcoord * scale + bias, from dst offsets to src offsets */
+      float sw = u_minify(src->vk.extent.width, src_level);
+      float sh = u_minify(src->vk.extent.height, src_level);
+      float kx = (float)(so[1].x - so[0].x) / (dofs[1].x - dofs[0].x);
+      float ky = (float)(so[1].y - so[0].y) / (dofs[1].y - dofs[0].y);
+      uint32_t push[FD4VK_MAX_PUSH_CONSTANTS / 4] = { 0 };
+      float *f = (float *)push;
+      f[8] = kx / sw;
+      f[9] = ky / sh;
+      f[10] = (so[0].x - dofs[0].x * kx) / sw;
+      f[11] = (so[0].y - dofs[0].y * ky) / sh;
+      emit_rect(cmd, ring, pipeline, push, fb_w, fb_h, ri.renderArea, 0.0f);
+   }
+
+   fd4vk_CmdEndRendering(fd4vk_cmd_buffer_to_handle(cmd));
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_CmdBlitImage2(VkCommandBuffer commandBuffer,
+                    const VkBlitImageInfo2 *pInfo)
+{
+   VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(fd4vk_image, src, pInfo->srcImage);
+   VK_FROM_HANDLE(fd4vk_image, dst, pInfo->dstImage);
+
+   if (!gfx_meta_get(cmd))
+      return;
+
+   for (uint32_t r = 0; r < pInfo->regionCount; r++) {
+      const VkImageBlit2 *b = &pInfo->pRegions[r];
+      bool src3d = src->vk.image_type == VK_IMAGE_TYPE_3D;
+      bool dst3d = dst->vk.image_type == VK_IMAGE_TYPE_3D;
+      uint32_t layers = dst3d
+         ? (uint32_t)abs(b->dstOffsets[1].z - b->dstOffsets[0].z)
+         : vk_image_subresource_layer_count(&dst->vk, &b->dstSubresource);
+
+      for (uint32_t l = 0; l < layers; l++) {
+         uint32_t dl, sl;
+         if (dst3d) {
+            int32_t dz0 = MIN2(b->dstOffsets[0].z, b->dstOffsets[1].z);
+            dl = dz0 + l;
+            /* nearest source slice for this destination slice */
+            float t = (l + 0.5f) / layers;
+            float sz = b->srcOffsets[0].z +
+                       t * (b->srcOffsets[1].z - b->srcOffsets[0].z);
+            sl = src3d ? (uint32_t)CLAMP(sz, 0, src->vk.extent.depth - 1)
+                       : b->srcSubresource.baseArrayLayer + l;
+         } else {
+            dl = b->dstSubresource.baseArrayLayer + l;
+            sl = src3d ? (uint32_t)MIN2(b->srcOffsets[0].z, b->srcOffsets[1].z) + l
+                       : b->srcSubresource.baseArrayLayer + l;
+         }
+         blit_layer(cmd, src, b->srcSubresource.mipLevel, sl, dst,
+                    b->dstSubresource.mipLevel, dl, b->srcOffsets,
+                    b->dstOffsets, pInfo->filter);
+      }
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_CmdResolveImage2(VkCommandBuffer commandBuffer,
+                       const VkResolveImageInfo2 *pInfo)
+{
+   /* Single-sampled only, so a resolve is a copy */
+   VkImageCopy2 regions[16];
+   uint32_t n = MIN2(pInfo->regionCount, 16);
+   for (uint32_t i = 0; i < n; i++) {
+      const VkImageResolve2 *r = &pInfo->pRegions[i];
+      regions[i] = (VkImageCopy2) {
+         .sType = VK_STRUCTURE_TYPE_IMAGE_COPY_2,
+         .srcSubresource = r->srcSubresource,
+         .srcOffset = r->srcOffset,
+         .dstSubresource = r->dstSubresource,
+         .dstOffset = r->dstOffset,
+         .extent = r->extent,
+      };
+   }
+   const VkCopyImageInfo2 copy = {
+      .sType = VK_STRUCTURE_TYPE_COPY_IMAGE_INFO_2,
+      .srcImage = pInfo->srcImage,
+      .srcImageLayout = pInfo->srcImageLayout,
+      .dstImage = pInfo->dstImage,
+      .dstImageLayout = pInfo->dstImageLayout,
+      .regionCount = n,
+      .pRegions = regions,
+   };
+   fd4vk_CmdCopyImage2(commandBuffer, &copy);
 }

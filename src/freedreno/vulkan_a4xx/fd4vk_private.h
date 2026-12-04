@@ -88,6 +88,7 @@ struct fd4vk_device {
    VkPipelineLayout meta_layout;
    VkPipeline copy_pipeline;
    VkPipeline fill_pipeline;
+   VkPipeline qresolve_pipeline;
 
    /* Shader private memory (VS, FS) and VSC buffers, as fd4_context */
    struct fd_bo *pvt_bo;
@@ -98,6 +99,7 @@ struct fd4vk_device {
    VkPipelineLayout gfx_meta_layout;
    VkPipeline clear_pipeline;
    VkPipeline restore_pipeline[3]; /* float, uint, sint */
+   VkPipeline blit_pipeline[3];
 };
 
 struct fd4vk_device_memory {
@@ -214,6 +216,24 @@ struct fd4vk_gfx_state {
    /* Command stream of the pass, replayed for every tile */
    struct list_head pass_chunks;
    struct fd_ringbuffer *main_ring;
+
+   /* Occlusion samples of the pass: sample k of tile t is at
+    * the tile's base (CP_SCRATCH_REG4) + k * 128 */
+   uint32_t sample_count;
+   uint32_t occ_count;
+   struct {
+      struct fd_bo *bo;
+      uint32_t offset; /* of the query's result */
+      int32_t start, end;
+      bool final;
+   } occ[16];
+
+   /* The active occlusion query, which may span passes */
+   struct {
+      struct fd_bo *bo;
+      uint32_t offset;
+      bool active;
+   } active_occ;
 };
 
 /* A buffer object of a command buffer's upload space */
@@ -279,6 +299,9 @@ void fd4vk_gfx_meta_finish(struct fd4vk_device *device);
 void fd4vk_cmd_bind_graphics_pipeline(struct fd4vk_cmd_buffer *cmd,
                                       struct fd4vk_pipeline *pipeline);
 
+bool fd4vk_external_memory_props(VkExternalMemoryHandleTypeFlagBits type,
+                                 VkExternalMemoryProperties *props);
+
 enum pipe_format fd4vk_pipe_format(VkFormat vk_format,
                                    VkImageAspectFlags aspect);
 uint64_t fd4vk_image_offset(const struct fd4vk_image *image, uint32_t level,
@@ -289,6 +312,16 @@ void fd4vk_image_view_init(struct fd4vk_image_view *view,
                            VkImageAspectFlags aspects, uint32_t base_level,
                            uint32_t levels, uint32_t base_layer,
                            uint32_t layers, const VkComponentMapping *swizzle);
+
+void fd4vk_cmd_occlusion_begin(struct fd4vk_cmd_buffer *cmd, struct fd_bo *bo,
+                               uint32_t offset);
+void fd4vk_cmd_occlusion_end(struct fd4vk_cmd_buffer *cmd, struct fd_bo *bo,
+                             uint32_t offset);
+void fd4vk_meta_query_resolve(struct fd4vk_cmd_buffer *cmd, struct fd_bo *src,
+                              uint64_t src_offset, uint32_t ntiles,
+                              uint32_t stride, uint32_t start_off,
+                              uint32_t end_off, struct fd_bo *dst,
+                              uint64_t dst_offset, bool final);
 
 void fd4vk_cmd_add_ref(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring);
 
