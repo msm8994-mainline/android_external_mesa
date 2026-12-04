@@ -92,7 +92,7 @@ struct fd4vk_pipeline {
    bool uses_tg4;
    uint32_t set_count;
    /* First const register (vec4) of the push constants */
-   uint32_t push_base_vec4;
+   uint32_t push_base_vec4, push_size_vec4;
    bool has_push;
 
    /* Graphics */
@@ -561,6 +561,58 @@ fd4vk_variant_upload(struct fd4vk_device *device, struct ir3_shader_variant *v)
    return true;
 }
 
+/* Subgroups are one invocation wide */
+static bool
+lower_subgroup_trivial(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   nir_def *repl = NULL;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_subgroup_size:
+      repl = nir_imm_int(b, 1);
+      break;
+   case nir_intrinsic_load_subgroup_invocation:
+      repl = nir_imm_int(b, 0);
+      break;
+   case nir_intrinsic_elect:
+      repl = nir_imm_true(b);
+      break;
+   case nir_intrinsic_load_subgroup_eq_mask:
+   case nir_intrinsic_load_subgroup_ge_mask:
+   case nir_intrinsic_load_subgroup_le_mask:
+      repl = nir_imm_ivec4(b, 1, 0, 0, 0);
+      break;
+   case nir_intrinsic_load_subgroup_gt_mask:
+   case nir_intrinsic_load_subgroup_lt_mask:
+      repl = nir_imm_ivec4(b, 0, 0, 0, 0);
+      break;
+   case nir_intrinsic_vote_any:
+   case nir_intrinsic_vote_all:
+   case nir_intrinsic_read_first_invocation:
+   case nir_intrinsic_read_invocation:
+   case nir_intrinsic_reduce:
+   case nir_intrinsic_inclusive_scan:
+      repl = intr->src[0].ssa;
+      break;
+   case nir_intrinsic_vote_ieq:
+   case nir_intrinsic_vote_feq:
+      repl = nir_imm_true(b);
+      break;
+   case nir_intrinsic_ballot: {
+      nir_def *bit = nir_b2i32(b, intr->src[0].ssa);
+      nir_def *zero = nir_imm_int(b, 0);
+      repl = intr->def.num_components == 4 ? nir_vec4(b, bit, zero, zero, zero)
+                                           : nir_u2uN(b, bit, intr->def.bit_size);
+      break;
+   }
+   default:
+      return false;
+   }
+   nir_def_replace(&intr->def, repl);
+   return true;
+}
+
 static void
 shared_var_info(const struct glsl_type *type, unsigned *size, unsigned *align)
 {
@@ -622,13 +674,20 @@ pipeline_layout_init(struct fd4vk_pipeline *pipeline,
       .api_wavesize = IR3_SINGLE_OR_DOUBLE,
       .real_wavesize = IR3_SINGLE_OR_DOUBLE,
    };
+   /* Graphics: the view index lives at c0.x, loaded per view by the tile
+    * code (A4xx has no multiview of its own) */
+   if (pipeline->is_graphics)
+      ir3_const_alloc(&options->const_allocs, IR3_CONST_ALLOC_DYN_DESCRIPTOR_OFFSET,
+                      compiler->const_upload_unit, compiler->const_upload_unit);
    if (pipeline->has_push) {
       ir3_const_alloc(&options->const_allocs, IR3_CONST_ALLOC_PUSH_CONSTS,
-                      align(DIV_ROUND_UP(FD4VK_MAX_PUSH_CONSTANTS, 16),
+                      align(DIV_ROUND_UP(push_size, 16),
                             compiler->const_upload_unit),
                       compiler->const_upload_unit);
       pipeline->push_base_vec4 =
          options->const_allocs.consts[IR3_CONST_ALLOC_PUSH_CONSTS].offset_vec4;
+      pipeline->push_size_vec4 =
+         options->const_allocs.consts[IR3_CONST_ALLOC_PUSH_CONSTS].size_vec4;
    }
 }
 
@@ -686,6 +745,8 @@ fd4vk_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
                nir_address_format_32bit_offset);
       NIR_PASS(_, nir, nir_lower_system_values);
       NIR_PASS(_, nir, nir_lower_compute_system_values, NULL);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_subgroup_trivial,
+               nir_metadata_control_flow, NULL);
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_descriptor_intrin,
                nir_metadata_control_flow, pipeline);
       NIR_PASS(_, nir, nir_lower_explicit_io,
@@ -1027,7 +1088,7 @@ emit_consts(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
    if (pipeline->has_push &&
        ir3_const_can_upload(&cs->allocs, IR3_CONST_ALLOC_PUSH_CONSTS,
                             v->constlen)) {
-      uint32_t dwords = MIN2(FD4VK_MAX_PUSH_CONSTANTS / 4,
+      uint32_t dwords = MIN2(pipeline->push_size_vec4 * 4,
                              (v->constlen - pipeline->push_base_vec4) * 4);
       emit_const_direct(ring, sb, pipeline->push_base_vec4, dwords, push);
    }
@@ -1468,9 +1529,11 @@ emit_dispatch_full(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline
    emit_textures(cmd, ring, SB4_CS_TEX, REG_A4XX_TPL1_TP_CS_BORDER_COLOR_BASE_ADDR,
                  v, pipeline, bound);
    OUT_PKT0(ring, REG_A4XX_TPL1_TP_FS_TEX_COUNT, 1);
-   OUT_RING(ring, A4XX_TPL1_TP_FS_TEX_COUNT_CS(
-                     pipeline->img_count ? 0x80
-                                         : pipeline->tex_count + v->tg4.count));
+   /* The register also holds the FS count, which draws rely on */
+   OUT_RING(ring, A4XX_TPL1_TP_FS_TEX_COUNT_FS(16) |
+                     A4XX_TPL1_TP_FS_TEX_COUNT_CS(
+                        pipeline->img_count ? 0x80
+                                            : pipeline->tex_count + v->tg4.count));
 
    emit_ssbos(ring, SB4_CS_SSBO, ssbo_count, ssbos);
    emit_images(ring, SB4_CS_TEX, SB4_CS_SSBO, v, pipeline, bound);
@@ -1701,10 +1764,19 @@ rows_extent(const struct fd4vk_rows *r, uint32_t row_bytes, uint32_t rows,
 
 /* Copy rows between buffer objects; one dispatch for up to 65535 rows and
  * layers */
+enum fd4vk_copy_mode {
+   COPY_BYTES = 0,
+   COPY_MASKED = 1,    /* dst = (dst & ~mask) | (src & mask) */
+   COPY_S8_UNPACK = 2, /* S8 bytes -> top byte of dwords */
+   COPY_S8_PACK = 3,   /* top byte of dwords -> S8 bytes */
+   COPY_AND = 4,       /* dst = src & mask */
+};
+
 static void
-meta_copy_rows(struct fd4vk_cmd_buffer *cmd, const struct fd4vk_rows *src,
-               const struct fd4vk_rows *dst, uint32_t row_bytes, uint32_t rows,
-               uint32_t layers)
+meta_copy_rows_mode(struct fd4vk_cmd_buffer *cmd, const struct fd4vk_rows *src,
+                    const struct fd4vk_rows *dst, uint32_t row_bytes,
+                    uint32_t rows, uint32_t layers, enum fd4vk_copy_mode mode,
+                    uint32_t mask, uint32_t src_row_bytes)
 {
    struct fd4vk_pipeline *copy, *fill;
 
@@ -1714,18 +1786,27 @@ meta_copy_rows(struct fd4vk_cmd_buffer *cmd, const struct fd4vk_rows *src,
    uint32_t src_rem = src->offset & 63, dst_rem = dst->offset & 63;
    struct fd4vk_descriptor ssbos[2] = {
       { src->bo, src->offset - src_rem,
-        align(src_rem + rows_extent(src, row_bytes, rows, layers), 4) + 4 },
+        align(src_rem + rows_extent(src, src_row_bytes, rows, layers), 4) + 4 },
       { dst->bo, dst->offset - dst_rem,
         align(dst_rem + rows_extent(dst, row_bytes, rows, layers), 4) + 4 },
    };
    uint32_t push[16] = {
       src_rem, dst_rem, row_bytes, src->pitch, dst->pitch, src->layer_size,
-      dst->layer_size,
+      dst->layer_size, mode, mask,
    };
    uint32_t dwords = DIV_ROUND_UP(row_bytes + 3, 4) + 1;
 
    emit_dispatch(cmd, copy, NULL, ssbos, NULL, push, 0, 0, 0,
                  DIV_ROUND_UP(dwords, 64), rows, layers);
+}
+
+static void
+meta_copy_rows(struct fd4vk_cmd_buffer *cmd, const struct fd4vk_rows *src,
+               const struct fd4vk_rows *dst, uint32_t row_bytes, uint32_t rows,
+               uint32_t layers)
+{
+   meta_copy_rows_mode(cmd, src, dst, row_bytes, rows, layers, COPY_BYTES, 0,
+                       row_bytes);
 }
 
 /* Fill rows with a repeated cpp-byte pattern under a byte mask */
@@ -1882,6 +1963,32 @@ buffer_image_copy(struct fd4vk_cmd_buffer *cmd, struct fd4vk_buffer *buffer,
    };
    uint32_t row_bytes = DIV_ROUND_UP(extent.width, bw) * cpp;
    uint32_t rows = DIV_ROUND_UP(extent.height, bh);
+   VkImageAspectFlags aspect = r->imageSubresource.aspectMask;
+
+   if (format == PIPE_FORMAT_Z24_UNORM_S8_UINT &&
+       aspect == VK_IMAGE_ASPECT_STENCIL_BIT) {
+      /* The buffer has one stencil byte per texel */
+      buf.pitch = DIV_ROUND_UP(row_len, bw);
+      buf.layer_size = buf.pitch * DIV_ROUND_UP(img_h, bh);
+      if (to_image)
+         meta_copy_rows_mode(cmd, &buf, &img, row_bytes, rows, layers,
+                             COPY_S8_UNPACK, 0, extent.width);
+      else
+         meta_copy_rows_mode(cmd, &img, &buf, extent.width, rows, layers,
+                             COPY_S8_PACK, 0, row_bytes);
+      return;
+   }
+   if (format == PIPE_FORMAT_Z24_UNORM_S8_UINT &&
+       aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
+      /* D24 in the low bits of each dword; keep the image's stencil */
+      if (to_image)
+         meta_copy_rows_mode(cmd, &buf, &img, row_bytes, rows, layers,
+                             COPY_MASKED, 0x00ffffff, row_bytes);
+      else
+         meta_copy_rows_mode(cmd, &img, &buf, row_bytes, rows, layers,
+                             COPY_AND, 0x00ffffff, row_bytes);
+      return;
+   }
 
    if (to_image)
       meta_copy_rows(cmd, &buf, &img, row_bytes, rows, layers);
@@ -1954,7 +2061,16 @@ fd4vk_CmdCopyImage2(VkCommandBuffer commandBuffer,
       bool s3 = src->vk.image_type == VK_IMAGE_TYPE_3D;
       bool d3 = dst->vk.image_type == VK_IMAGE_TYPE_3D;
       uint32_t layers = s3 == d3 ? MIN2(sl, dl) : s3 ? dl : sl;
-      meta_copy_rows(cmd, &s, &d, row_bytes, rows, layers);
+      VkImageAspectFlags aspect = r->srcSubresource.aspectMask;
+      if (sfmt == PIPE_FORMAT_Z24_UNORM_S8_UINT &&
+          aspect != (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+         meta_copy_rows_mode(cmd, &s, &d, row_bytes, rows, layers, COPY_MASKED,
+                             aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? 0x00ffffff
+                                                                 : 0xff000000,
+                             row_bytes);
+      } else {
+         meta_copy_rows(cmd, &s, &d, row_bytes, rows, layers);
+      }
    }
 }
 

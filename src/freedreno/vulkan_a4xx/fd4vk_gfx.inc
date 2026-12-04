@@ -20,6 +20,18 @@
 
 /* Shaders */
 
+/* gl_ViewIndex: c0.x, set per view by the tile code */
+static bool
+lower_view_index(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_view_index)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def,
+                   nir_load_const_ir3(b, 1, 32, nir_imm_int(b, 0), .base = 0));
+   return true;
+}
+
 /* NIR of a graphics stage, lowered like compute shaders plus I/O */
 static nir_shader *
 gfx_stage_to_nir(struct fd4vk_device *device, struct fd4vk_pipeline *pipeline,
@@ -44,6 +56,10 @@ gfx_stage_to_nir(struct fd4vk_device *device, struct fd4vk_pipeline *pipeline,
 
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    NIR_PASS(_, nir, nir_lower_system_values);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_view_index,
+            nir_metadata_control_flow, NULL);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_subgroup_trivial,
+            nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_descriptor_intrin,
             nir_metadata_control_flow, pipeline);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo | nir_var_mem_ubo,
@@ -121,6 +137,7 @@ gfx_pipeline_compile(struct fd4vk_device *device,
    struct ir3_shader_options options;
    VkResult result = VK_SUCCESS;
 
+   pipeline->is_graphics = true;
    pipeline_layout_init(pipeline, layout, compiler, &options);
 
    nir_shader *vs = gfx_stage_to_nir(device, pipeline, vs_info, &result);
@@ -1635,6 +1652,7 @@ fd4vk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    struct fd4vk_gfx_state *g = &cmd->gfx_state;
 
    g->area = pRenderingInfo->renderArea;
+   g->view_mask = pRenderingInfo->viewMask;
    bool resuming = pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT;
    bool suspending = pRenderingInfo->flags & VK_RENDERING_SUSPENDING_BIT;
    g->color_count = MIN2(pRenderingInfo->colorAttachmentCount, FD4VK_MAX_RTS);
@@ -2053,6 +2071,12 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
    OUT_RING(ring, 0x00000000);
    OUT_RING(ring, 0x00000012);
 
+   /* Texture counts may have been changed by compute */
+   OUT_PKT0(ring, REG_A4XX_TPL1_TP_TEX_COUNT, 1);
+   OUT_RING(ring, A4XX_TPL1_TP_TEX_COUNT_VS(16));
+   OUT_PKT0(ring, REG_A4XX_TPL1_TP_FS_TEX_COUNT, 1);
+   OUT_RING(ring, A4XX_TPL1_TP_FS_TEX_COUNT_FS(16));
+
    OUT_PKT0(ring, REG_A4XX_VSC_BIN_SIZE, 1);
    OUT_RING(ring, A4XX_VSC_BIN_SIZE_WIDTH(gmem.bin_w) |
                      A4XX_VSC_BIN_SIZE_HEIGHT(gmem.bin_h));
@@ -2062,17 +2086,28 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
    OUT_PKT0(ring, REG_A4XX_PC_VSTREAM_CONTROL, 1);
    OUT_RING(ring, 0);
 
+   /* Multiview: the pass again for every view, on the view's layer */
+   uint32_t view_mask = g->view_mask ? g->view_mask : 1;
+   uint32_t nviews = util_bitcount(view_mask);
+   uint32_t ntiles = gmem.nbins_x * gmem.nbins_y * nviews;
+
    /* Per-tile occlusion sample areas */
    struct fd_bo *samples_bo = NULL;
    uint32_t samples_off = 0, samples_stride = g->sample_count * 128;
    if (g->sample_count) {
-      uint8_t *map = fd4vk_cmd_upload(cmd, samples_stride * gmem.nbins_x *
-                                              gmem.nbins_y,
-                                      128, &samples_bo, &samples_off);
+      uint8_t *map = fd4vk_cmd_upload(cmd, samples_stride * ntiles, 128,
+                                      &samples_bo, &samples_off);
       if (!map)
          goto out;
-      memset(map, 0, samples_stride * gmem.nbins_x * gmem.nbins_y);
+      memset(map, 0, samples_stride * ntiles);
    }
+
+   struct fd4vk_image_view *orig_views[FD4VK_MAX_RTS + 1];
+   struct fd4vk_image_view layer_views[FD4VK_MAX_RTS + 1];
+   for (unsigned i = 0; i < g->color_count; i++)
+      orig_views[i] = g->color[i].view;
+   orig_views[FD4VK_MAX_RTS] = g->zs.view;
+   uint32_t view_idx = 0;
 
    VkClearColorValue colors[FD4VK_MAX_RTS];
    uint32_t clear_mask = 0;
@@ -2100,6 +2135,20 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
    bool zs_store = g->zs.view && (g->zs.store == VK_ATTACHMENT_STORE_OP_STORE ||
                                   g->stencil_store == VK_ATTACHMENT_STORE_OP_STORE);
 
+   u_foreach_bit(view, view_mask) {
+   /* The attachments at layer base + view */
+   for (unsigned i = 0; i <= FD4VK_MAX_RTS; i++) {
+      struct fd4vk_attachment *a = i == FD4VK_MAX_RTS ? &g->zs
+                                   : i < g->color_count ? &g->color[i] : NULL;
+      if (!a || !orig_views[i])
+         continue;
+      layer_views[i] = *orig_views[i];
+      layer_views[i].offset +=
+         (uint64_t)view * fdl_layer_stride(&orig_views[i]->image->layout,
+                                           orig_views[i]->vk.base_mip_level);
+      a->view = &layer_views[i];
+   }
+
    for (uint32_t ty = 0; ty < gmem.nbins_y; ty++) {
       for (uint32_t tx = 0; tx < gmem.nbins_x; tx++) {
          uint32_t x1 = gmem.minx + tx * gmem.bin_w;
@@ -2119,7 +2168,8 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
             OUT_RING(ring, 0);
             OUT_PKT0(ring, REG_AXXX_CP_SCRATCH_REG4, 1);
             OUT_RELOC(ring, samples_bo,
-                      samples_off + (ty * gmem.nbins_x + tx) * samples_stride,
+                      samples_off + ((view_idx * gmem.nbins_y + ty) *
+                                     gmem.nbins_x + tx) * samples_stride,
                       0, 0);
          }
 
@@ -2170,6 +2220,11 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
                            A4XX_GRAS_SC_CONTROL_MSAA_DISABLE |
                            A4XX_GRAS_SC_CONTROL_MSAA_SAMPLES(MSAA_ONE) |
                            A4XX_GRAS_SC_CONTROL_RASTER_MODE(0));
+
+         /* gl_ViewIndex for the pass's shaders (c0.x) */
+         const uint32_t view_const[4] = { view, 0, 0, 0 };
+         emit_const_direct(ring, SB4_VS_SHADER, 0, 4, view_const);
+         emit_const_direct(ring, SB4_FS_SHADER, 0, 4, view_const);
 
          /* The pass, called from the submit's primary ring */
          list_for_each_entry(struct fd4vk_cs_chunk, chunk, &g->pass_chunks, link) {
@@ -2245,6 +2300,12 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
                            A4XX_GRAS_SC_CONTROL_RASTER_MODE(0));
       }
    }
+   view_idx++;
+   }
+
+   for (unsigned i = 0; i < g->color_count; i++)
+      g->color[i].view = orig_views[i];
+   g->zs.view = orig_views[FD4VK_MAX_RTS];
 
    /* Let the resolves land before anything else touches RB state */
    ring = fd4vk_cs_reserve(cmd, 16);
@@ -2260,7 +2321,7 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
       if (g->occ[i].end < 0)
          continue;
       fd4vk_meta_query_resolve(cmd, samples_bo, samples_off,
-                               gmem.nbins_x * gmem.nbins_y, samples_stride,
+                               ntiles, samples_stride,
                                g->occ[i].start * 128, g->occ[i].end * 128,
                                g->occ[i].bo, g->occ[i].offset, g->occ[i].final);
    }

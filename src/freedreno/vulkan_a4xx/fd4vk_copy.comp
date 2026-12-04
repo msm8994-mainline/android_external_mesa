@@ -1,6 +1,11 @@
 #version 450
 /* Transfer copies: x is a dword of a destination row, y the row, z the
  * layer. Offsets are bytes from the bound (64-byte aligned) buffer starts.
+ * Modes for packed depth/stencil (D24S8, stencil in the top byte):
+ *   1: dst = (dst & ~mask) | (src & mask), dword texels
+ *   2: S8 bytes -> top byte of dst dwords
+ *   3: top byte of src dwords -> S8 bytes
+ *   4: dst = src & mask, dword texels
  */
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 0) readonly buffer S { uint s[]; };
@@ -8,7 +13,13 @@ layout(set = 0, binding = 1) buffer D { uint d[]; };
 layout(push_constant) uniform P {
 	uint src_byte; uint dst_byte; uint row_bytes;
 	uint src_pitch; uint dst_pitch; uint src_layer; uint dst_layer;
+	uint mode; uint mask;
 };
+
+uint src_byte_at(uint sp)
+{
+	return (s[sp / 4u] >> ((sp & 3u) * 8u)) & 0xffu;
+}
 
 void main()
 {
@@ -20,20 +31,34 @@ void main()
 	if (k * 4u >= end)
 		return;
 
-	if (((sbase | dbase | row_bytes) & 3u) == 0u) {
+	if (mode == 1u || mode == 4u) {
+		uint sv = s[(k * 4u - dbase + sbase) / 4u] & mask;
+		d[k] = mode == 4u ? sv : (d[k] & ~mask) | sv;
+		return;
+	}
+	if (mode == 2u) {
+		uint texel = (k * 4u - dbase) / 4u;
+		d[k] = (d[k] & 0x00ffffffu) | (src_byte_at(sbase + texel) << 24u);
+		return;
+	}
+
+	if (mode == 0u && ((sbase | dbase | row_bytes) & 3u) == 0u) {
 		d[k] = s[(k * 4u - dbase + sbase) / 4u];
 		return;
 	}
 
-	uint value = 0u, mask = 0u;
+	uint value = 0u, bmask = 0u;
 	for (uint j = 0u; j < 4u; j++) {
 		uint pos = k * 4u + j;
 		if (pos < dbase || pos >= end)
 			continue;
-		uint sp = pos - dbase + sbase;
-		uint byte = (s[sp / 4u] >> ((sp & 3u) * 8u)) & 0xffu;
+		uint byte;
+		if (mode == 3u)
+			byte = s[(sbase + (pos - dbase) * 4u) / 4u] >> 24u;
+		else
+			byte = src_byte_at(pos - dbase + sbase);
 		value |= byte << (j * 8u);
-		mask |= 0xffu << (j * 8u);
+		bmask |= 0xffu << (j * 8u);
 	}
-	d[k] = mask == 0xffffffffu ? value : (d[k] & ~mask) | value;
+	d[k] = bmask == 0xffffffffu ? value : (d[k] & ~bmask) | value;
 }

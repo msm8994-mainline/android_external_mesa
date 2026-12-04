@@ -144,8 +144,33 @@ static void
 fd4vk_get_features(struct vk_features *f)
 {
    *f = (struct vk_features) {
+      /* Vulkan 1.0 */
       .robustBufferAccess = true,
+      .fullDrawIndexUint32 = true,
+      .imageCubeArray = true,
+      .independentBlend = true,
+      .logicOp = true,
+      .multiDrawIndirect = true,
+      .depthClamp = true,
+      .depthBiasClamp = true,
+      .fillModeNonSolid = true,
+      .largePoints = true,
+      .samplerAnisotropy = true,
+      .textureCompressionETC2 = true,
+      .textureCompressionASTC_LDR = true,
+      .occlusionQueryPrecise = true,
+      .fragmentStoresAndAtomics = true,
+      .shaderUniformBufferArrayDynamicIndexing = true,
+      .shaderSampledImageArrayDynamicIndexing = true,
+      .shaderStorageBufferArrayDynamicIndexing = true,
+      .shaderStorageImageArrayDynamicIndexing = true,
+
+      /* Vulkan 1.1 */
+      .multiview = true,
+      .shaderDrawParameters = true,
+
       .synchronization2 = true,
+      .dynamicRendering = true,
    };
 }
 
@@ -240,11 +265,31 @@ fd4vk_get_properties(struct fd4vk_physical_device *pdev,
       .optimalBufferCopyOffsetAlignment = 64,
       .optimalBufferCopyRowPitchAlignment = 64,
       .nonCoherentAtomSize = 64,
+
+      /* Vulkan 1.1: subgroups are one invocation wide */
+      .subgroupSize = 1,
+      .subgroupSupportedStages = VK_SHADER_STAGE_ALL,
+      .subgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT |
+                                     VK_SUBGROUP_FEATURE_VOTE_BIT,
+      .subgroupQuadOperationsInAllStages = false,
+      .pointClippingBehavior = VK_POINT_CLIPPING_BEHAVIOR_ALL_CLIP_PLANES,
+      .maxMultiviewViewCount = 8,
+      .maxMultiviewInstanceIndex = (1u << 27) - 1,
+      .protectedNoFault = false,
+      .maxPerSetDescriptors = 1024,
+      .maxMemoryAllocationSize = 1ull << 31,
    };
 
    snprintf(p->deviceName, sizeof(p->deviceName), "Adreno (TM) %u",
             pdev->dev_id.gpu_id);
    memset(p->pipelineCacheUUID, 0, sizeof(p->pipelineCacheUUID));
+
+   /* Vulkan 1.1 IDs: the chip, and this driver */
+   memset(p->deviceUUID, 0, sizeof(p->deviceUUID));
+   memcpy(p->deviceUUID, &pdev->dev_id.chip_id,
+          MIN2(sizeof(pdev->dev_id.chip_id), sizeof(p->deviceUUID)));
+   memset(p->driverUUID, 0, sizeof(p->driverUUID));
+   memcpy(p->driverUUID, "fd4vk-a4xx", 10);
 }
 
 static VkResult

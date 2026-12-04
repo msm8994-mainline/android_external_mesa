@@ -34,7 +34,7 @@
 
 #include "fd4vk_entrypoints.h"
 
-#define FD4VK_API_VERSION VK_MAKE_VERSION(1, 0, VK_HEADER_VERSION)
+#define FD4VK_API_VERSION VK_MAKE_VERSION(1, 1, VK_HEADER_VERSION)
 
 /* Size of each command stream chunk of a command buffer */
 #define FD4VK_CS_CHUNK (64 * 1024)
@@ -205,6 +205,7 @@ struct fd4vk_gfx_state {
 
    /* Render pass */
    bool rendering;
+   uint32_t view_mask;
    VkRect2D area;
    uint32_t color_count;
    struct fd4vk_attachment color[FD4VK_MAX_RTS];
