@@ -95,6 +95,9 @@ struct ir3_sched_ctx {
    int sy_delay;
    int ss_delay;
 
+   /* Whether an (sy) producer is ready to be scheduled now */
+   bool sy_producer_ready;
+
    /* We order the scheduled (sy)/(ss) producers, and keep track of the
     * index of the last waited on instruction, so we can know which
     * instructions are still outstanding (and therefore would require us to
@@ -621,7 +624,7 @@ should_defer(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
     * limit this rule to cases where there are remaining texture
     * fetches
     */
-   if (ctx->sy_delay && ctx->remaining_tex) {
+   if (ctx->sy_delay && ctx->remaining_tex && ctx->sy_producer_ready) {
       if (sched_check_src_cond(instr, is_outstanding_sy, ctx))
          return true;
    }
@@ -880,6 +883,19 @@ choose_instr(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes)
    chosen = choose_instr_prio(ctx, notes);
    if (chosen)
       return chosen->instr;
+
+   /* Deferring a consumer of an outstanding fetch only pays off if another
+    * fetch can go in the meantime.  When the next one is held back, e.g. by
+    * memory ordering behind the store that is being deferred, deferring
+    * just hoists every independent instruction and runs RA out of registers.
+    */
+   ctx->sy_producer_ready = false;
+   foreach_sched_node (n, &ctx->dag->heads) {
+      if (is_sy_producer(n->instr)) {
+         ctx->sy_producer_ready = true;
+         break;
+      }
+   }
 
    chosen = choose_instr_dec(ctx, notes, true);
    if (chosen)
