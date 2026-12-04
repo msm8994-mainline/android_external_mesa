@@ -1765,9 +1765,9 @@ void st_init_extensions(struct pipe_screen *screen,
       extensions->ARB_gpu_shader5 &&
       extensions->EXT_shader_integer_mix;
 
+   /* OES_texture_cube_map_array only interacts with OES_geometry_shader */
    extensions->OES_texture_cube_map_array =
       (extensions->ARB_ES3_1_compatibility || ESSLVersion >= 310) &&
-      extensions->OES_geometry_shader &&
       extensions->ARB_texture_cube_map_array;
 
    extensions->OES_viewport_array =
