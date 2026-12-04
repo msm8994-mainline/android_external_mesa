@@ -2,7 +2,7 @@
  * Copyright © 2026 davigamer987
  * SPDX-License-Identifier: MIT
  *
- * Vulkan driver for Adreno 4xx: storage-buffer descriptors and compute
+ * Vulkan driver for Adreno 4xx: buffer descriptors and compute
  * pipelines (SPIR-V -> NIR -> ir3), dispatched as the A4xx GL driver does
  * (fd4_compute.c).
  */
@@ -25,7 +25,7 @@
 #include "vk_pipeline.h"
 #include "vk_pipeline_layout.h"
 
-/* Descriptor set layouts: storage buffers only */
+/* Descriptor set layouts: uniform and storage buffers */
 
 struct fd4vk_set_binding {
    VkDescriptorType type;
@@ -68,7 +68,13 @@ struct fd4vk_pipeline {
     * elements follow it */
    uint32_t slot_base[MESA_VK_MAX_DESCRIPTOR_SETS][32];
    uint32_t ssbo_count;
+   /* UBO index of each (set, binding), likewise */
+   uint32_t ubo_base[MESA_VK_MAX_DESCRIPTOR_SETS][32];
+   uint32_t ubo_count;
    uint32_t set_count;
+   /* First const register (vec4) of the push constants */
+   uint32_t push_base_vec4;
+   bool has_push;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(fd4vk_set_layout, vk.base, VkDescriptorSetLayout,
@@ -84,6 +90,20 @@ static bool
 fd4vk_is_ssbo(VkDescriptorType type)
 {
    return type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+          type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+}
+
+static bool
+fd4vk_is_ubo(VkDescriptorType type)
+{
+   return type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+          type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+}
+
+static bool
+fd4vk_is_dynamic(VkDescriptorType type)
+{
+   return type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
           type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
 }
 
@@ -129,7 +149,8 @@ fd4vk_GetDescriptorSetLayoutSupport(VkDevice _device,
 {
    bool ok = true;
    for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++)
-      ok &= fd4vk_is_ssbo(pCreateInfo->pBindings[i].descriptorType) &&
+      ok &= (fd4vk_is_ssbo(pCreateInfo->pBindings[i].descriptorType) ||
+             fd4vk_is_ubo(pCreateInfo->pBindings[i].descriptorType)) &&
             pCreateInfo->pBindings[i].binding < 32;
    pSupport->supported = ok;
 }
@@ -246,8 +267,11 @@ fd4vk_UpdateDescriptorSets(VkDevice _device, uint32_t writeCount,
             elem -= set->layout->bindings[binding].count;
             binding++;
          }
-         if (!fd4vk_is_ssbo(w->descriptorType))
+         if (!fd4vk_is_ssbo(w->descriptorType) &&
+             !fd4vk_is_ubo(w->descriptorType)) {
+            elem++;
             continue;
+         }
 
          const VkDescriptorBufferInfo *bi = &w->pBufferInfo[j];
          VK_FROM_HANDLE(fd4vk_buffer, buffer, bi->buffer);
@@ -291,8 +315,10 @@ lower_descriptor_intrin(nir_builder *b, nir_intrinsic_instr *intr, void *data)
       b->cursor = nir_before_instr(&intr->instr);
       uint32_t set = nir_intrinsic_desc_set(intr);
       uint32_t binding = nir_intrinsic_binding(intr);
-      nir_def *slot = nir_iadd_imm(b, intr->src[0].ssa,
-                                   pipeline->slot_base[set][binding]);
+      uint32_t base = fd4vk_is_ubo(nir_intrinsic_desc_type(intr))
+                         ? pipeline->ubo_base[set][binding]
+                         : pipeline->slot_base[set][binding];
+      nir_def *slot = nir_iadd_imm(b, intr->src[0].ssa, base);
       nir_def_replace(&intr->def, nir_vec2(b, slot, nir_imm_int(b, 0)));
       return true;
    }
@@ -320,6 +346,25 @@ lower_descriptor_intrin(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    default:
       return false;
    }
+}
+
+/* Push constants live in the const file at push_base_vec4 */
+static bool
+lower_push_constant(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct fd4vk_pipeline *pipeline = data;
+
+   if (intr->intrinsic != nir_intrinsic_load_push_constant)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *dword = nir_ushr_imm(
+      b, nir_iadd_imm(b, intr->src[0].ssa, nir_intrinsic_base(intr)), 2);
+   nir_def *load = nir_load_const_ir3(b, intr->def.num_components,
+                                      intr->def.bit_size, dword,
+                                      .base = pipeline->push_base_vec4 * 4);
+   nir_def_replace(&intr->def, load);
+   return true;
 }
 
 static void
@@ -358,8 +403,8 @@ fd4vk_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
          break;
       }
 
-      /* SSBO slots: the storage buffers of each set in order */
-      uint32_t slot = 0;
+      /* SSBO slots and UBO indices: the buffers of each set in order */
+      uint32_t slot = 0, ubo = 0;
       pipeline->set_count = layout->set_count;
       for (uint32_t s = 0; s < layout->set_count; s++) {
          struct fd4vk_set_layout *sl = container_of(
@@ -368,18 +413,41 @@ fd4vk_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
             continue;
          for (uint32_t b = 0; b < sl->binding_count; b++) {
             pipeline->slot_base[s][b] = slot;
+            pipeline->ubo_base[s][b] = ubo;
             if (fd4vk_is_ssbo(sl->bindings[b].type))
                slot += sl->bindings[b].count;
+            else if (fd4vk_is_ubo(sl->bindings[b].type))
+               ubo += sl->bindings[b].count;
          }
       }
       pipeline->ssbo_count = slot;
+      pipeline->ubo_count = ubo;
+
+      uint32_t push_size = 0;
+      for (uint32_t r = 0; r < layout->push_range_count; r++)
+         push_size = MAX2(push_size, layout->push_ranges[r].offset +
+                                        layout->push_ranges[r].size);
+      pipeline->has_push = push_size > 0;
+
+      struct ir3_shader_options options = {
+         .api_wavesize = IR3_SINGLE_OR_DOUBLE,
+         .real_wavesize = IR3_SINGLE_OR_DOUBLE,
+      };
+      if (pipeline->has_push) {
+         ir3_const_alloc(&options.const_allocs, IR3_CONST_ALLOC_PUSH_CONSTS,
+                         align(DIV_ROUND_UP(FD4VK_MAX_PUSH_CONSTANTS, 16),
+                               compiler->const_upload_unit),
+                         compiler->const_upload_unit);
+         pipeline->push_base_vec4 =
+            options.const_allocs.consts[IR3_CONST_ALLOC_PUSH_CONSTS].offset_vec4;
+      }
 
       const struct spirv_to_nir_options spirv_options = {
          .environment = NIR_SPIRV_VULKAN,
          .ubo_addr_format = nir_address_format_32bit_index_offset,
          .ssbo_addr_format = nir_address_format_32bit_index_offset,
          .phys_ssbo_addr_format = nir_address_format_64bit_global,
-         .push_const_addr_format = nir_address_format_logical,
+         .push_const_addr_format = nir_address_format_32bit_offset,
          .shared_addr_format = nir_address_format_32bit_offset,
       };
 
@@ -401,8 +469,14 @@ fd4vk_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
       NIR_PASS(_, nir, nir_lower_compute_system_values, NULL);
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_descriptor_intrin,
                nir_metadata_control_flow, pipeline);
-      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
+      NIR_PASS(_, nir, nir_lower_explicit_io,
+               nir_var_mem_ssbo | nir_var_mem_ubo,
                nir_address_format_32bit_index_offset);
+      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
+               nir_address_format_32bit_offset);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_push_constant,
+               nir_metadata_control_flow, pipeline);
+      nir->info.num_ubos = pipeline->ubo_count;
 
       for (int c = 0; c < 3; c++)
          pipeline->local_size[c] = nir->info.workgroup_size[c];
@@ -411,10 +485,6 @@ fd4vk_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
       struct ir3_shader_nir_options nir_options = { 0 };
       ir3_finalize_nir(compiler, &nir_options, nir);
 
-      const struct ir3_shader_options options = {
-         .api_wavesize = IR3_SINGLE_OR_DOUBLE,
-         .real_wavesize = IR3_SINGLE_OR_DOUBLE,
-      };
       pipeline->shader = ir3_shader_from_nir(compiler, nir, &options, NULL);
       pipeline->shader->cs.req_local_mem = shared_size;
 
@@ -492,7 +562,7 @@ fd4vk_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
              sizeof(cmd->compute.dyn_offsets[s]));
       for (uint32_t b = 0; set && b < set->layout->binding_count; b++) {
          const struct fd4vk_set_binding *sb = &set->layout->bindings[b];
-         if (sb->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
+         if (!fd4vk_is_dynamic(sb->type))
             continue;
          for (uint32_t e = 0; e < sb->count && dyn < dynamicOffsetCount; e++)
             cmd->compute.dyn_offsets[s][sb->first + e] = pDynamicOffsets[dyn++];
@@ -654,17 +724,12 @@ emit_immediates(struct fd_ringbuffer *ring, const struct ir3_shader_variant *v)
       OUT_RING(ring, i < (int)v->imm_state.count ? v->imm_state.values[i] : 0);
 }
 
-/* As emit_ssbos() in fd4_emit.c */
+/* The bound buffers of one kind, in the pipeline's slot order */
 static void
-emit_ssbos(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
-           struct fd4vk_pipeline *pipeline)
+gather_buffers(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline,
+               bool ubo, struct fd4vk_descriptor *descs, uint32_t count)
 {
-   uint32_t count = pipeline->ssbo_count;
-   struct fd4vk_descriptor descs[64] = { 0 };
-
-   if (!count)
-      return;
-   count = MIN2(count, ARRAY_SIZE(descs));
+   memset(descs, 0, count * sizeof(*descs));
 
    for (uint32_t s = 0; s < pipeline->set_count; s++) {
       struct fd4vk_descriptor_set *set = cmd->compute.sets[s];
@@ -672,10 +737,11 @@ emit_ssbos(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
          continue;
       for (uint32_t b = 0; b < set->layout->binding_count; b++) {
          const struct fd4vk_set_binding *sb = &set->layout->bindings[b];
-         if (!fd4vk_is_ssbo(sb->type))
+         if (ubo ? !fd4vk_is_ubo(sb->type) : !fd4vk_is_ssbo(sb->type))
             continue;
          for (uint32_t e = 0; e < sb->count; e++) {
-            uint32_t slot = pipeline->slot_base[s][b] + e;
+            uint32_t slot = (ubo ? pipeline->ubo_base[s][b]
+                                 : pipeline->slot_base[s][b]) + e;
             if (slot >= count)
                continue;
             descs[slot] = set->descs[sb->first + e];
@@ -683,6 +749,121 @@ emit_ssbos(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
          }
       }
    }
+}
+
+static void
+emit_const_direct(struct fd_ringbuffer *ring, uint32_t vec4, uint32_t dwords,
+                  const uint32_t *data)
+{
+   OUT_PKT3(ring, CP_LOAD_STATE4, 2 + dwords);
+   OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(vec4) |
+                     CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+                     CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_SHADER) |
+                     CP_LOAD_STATE4_0_NUM_UNIT(dwords / 4));
+   OUT_RING(ring, CP_LOAD_STATE4_1_EXT_SRC_ADDR(0) |
+                     CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
+   for (uint32_t i = 0; i < dwords; i++)
+      OUT_RING(ring, data[i]);
+}
+
+/* Push constants, UBO pointers and the UBO ranges ir3 moved into the const
+ * file, as ir3_emit_user_consts() and ir3_emit_ubos() */
+static void
+emit_consts(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
+            struct fd4vk_pipeline *pipeline)
+{
+   const struct ir3_shader_variant *v = pipeline->v;
+   const struct ir3_const_state *cs = ir3_const_state(v);
+   const struct ir3_ubo_analysis_state *state = &cs->ubo_state;
+   struct fd4vk_descriptor ubos[64];
+   uint32_t num_ubos = MIN2(cs->num_ubos, ARRAY_SIZE(ubos));
+
+   if (pipeline->has_push &&
+       ir3_const_can_upload(&cs->allocs, IR3_CONST_ALLOC_PUSH_CONSTS,
+                            v->constlen)) {
+      uint32_t dwords = MIN2(FD4VK_MAX_PUSH_CONSTANTS / 4,
+                             (v->constlen - pipeline->push_base_vec4) * 4);
+      emit_const_direct(ring, pipeline->push_base_vec4, dwords,
+                        cmd->compute.push);
+   }
+
+   gather_buffers(cmd, pipeline, true, ubos, num_ubos);
+   if (cs->consts_ubo.idx >= 0 && cs->consts_ubo.idx < (int)num_ubos) {
+      ubos[cs->consts_ubo.idx] = (struct fd4vk_descriptor) {
+         .bo = pipeline->bo,
+         .offset = v->info.constant_data_offset,
+         .range = v->constant_data_size,
+      };
+   }
+
+   for (uint32_t i = 0; i < state->num_enabled; i++) {
+      const struct ir3_ubo_range *r = &state->range[i];
+      uint32_t idx = r->ubo.block;
+      if (idx >= num_ubos || !ubos[idx].bo || 16 * v->constlen <= r->offset)
+         continue;
+
+      uint32_t size = MIN2(r->end - r->start, 16 * v->constlen - r->offset);
+      uint64_t src = ubos[idx].offset + r->start;
+      /* Whole vec4 groups, without reading past the buffer object */
+      size = MIN2(align(size, 64), (fd_bo_size(ubos[idx].bo) - src) & ~63u);
+      if (!size)
+         continue;
+
+      OUT_PKT3(ring, CP_LOAD_STATE4, 2);
+      OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(r->offset / 16) |
+                        CP_LOAD_STATE4_0_STATE_SRC(SS4_INDIRECT) |
+                        CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_SHADER) |
+                        CP_LOAD_STATE4_0_NUM_UNIT(size / 16));
+      OUT_RELOC(ring, ubos[idx].bo, src,
+                CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS), 0);
+   }
+
+   if (num_ubos &&
+       ir3_const_can_upload(&cs->allocs, IR3_CONST_ALLOC_UBO_PTRS,
+                            v->constlen)) {
+      uint32_t base = cs->allocs.consts[IR3_CONST_ALLOC_UBO_PTRS].offset_vec4;
+      uint32_t anum = align(num_ubos, 4);
+
+      OUT_PKT3(ring, CP_LOAD_STATE4, 2 + anum);
+      OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(base) |
+                        CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+                        CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_SHADER) |
+                        CP_LOAD_STATE4_0_NUM_UNIT(anum / 4));
+      OUT_RING(ring, CP_LOAD_STATE4_1_EXT_SRC_ADDR(0) |
+                        CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
+      for (uint32_t i = 0; i < anum; i++) {
+         if (i < num_ubos && ubos[i].bo)
+            OUT_RELOC(ring, ubos[i].bo, ubos[i].offset, 0, 0);
+         else
+            OUT_RING(ring, 0);
+      }
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
+                           const VkPushConstantsInfoKHR *pInfo)
+{
+   VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+
+   if (pInfo->offset + pInfo->size > FD4VK_MAX_PUSH_CONSTANTS)
+      return;
+   memcpy((uint8_t *)cmd->compute.push + pInfo->offset, pInfo->pValues,
+          pInfo->size);
+}
+
+/* As emit_ssbos() in fd4_emit.c */
+static void
+emit_ssbos(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
+           struct fd4vk_pipeline *pipeline)
+{
+   uint32_t count = pipeline->ssbo_count;
+   struct fd4vk_descriptor descs[64];
+
+   if (!count)
+      return;
+   count = MIN2(count, ARRAY_SIZE(descs));
+   gather_buffers(cmd, pipeline, false, descs, count);
 
    OUT_PKT3(ring, CP_LOAD_STATE4, 2 + 4 * count);
    OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(0) |
@@ -729,7 +910,8 @@ fd4vk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseX,
       return;
 
    struct fd_ringbuffer *ring = fd4vk_cs_reserve(
-      cmd, 512 + 4 * pipeline->v->imm_state.count + 6 * pipeline->ssbo_count);
+      cmd, 640 + 4 * pipeline->v->imm_state.count + 6 * pipeline->ssbo_count +
+              4 * pipeline->ubo_count + 4 * IR3_MAX_UBO_PUSH_RANGES);
    if (!ring)
       return;
 
@@ -744,6 +926,7 @@ fd4vk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseX,
    OUT_RING(ring, A4XX_TPL1_TP_FS_TEX_COUNT_CS(0));
 
    emit_ssbos(cmd, ring, pipeline);
+   emit_consts(cmd, ring, pipeline);
    emit_immediates(ring, pipeline->v);
 
    const uint32_t *ls = pipeline->local_size;

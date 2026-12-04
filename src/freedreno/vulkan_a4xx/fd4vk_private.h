@@ -34,6 +34,9 @@
 /* Size of each command stream chunk of a command buffer */
 #define FD4VK_CS_CHUNK (16 * 1024)
 
+/* maxPushConstantsSize, in bytes */
+#define FD4VK_MAX_PUSH_CONSTANTS 128
+
 struct ir3_compiler;
 struct fd4vk_pipeline;
 struct fd4vk_descriptor_set;
@@ -98,6 +101,7 @@ struct fd4vk_cmd_buffer {
       struct fd4vk_pipeline *pipeline;
       struct fd4vk_descriptor_set *sets[MESA_VK_MAX_DESCRIPTOR_SETS];
       uint32_t dyn_offsets[MESA_VK_MAX_DESCRIPTOR_SETS][64];
+      uint32_t push[FD4VK_MAX_PUSH_CONSTANTS / 4];
    } compute;
 };
 
