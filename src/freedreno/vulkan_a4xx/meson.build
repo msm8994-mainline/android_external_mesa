@@ -1,0 +1,40 @@
+# Copyright © 2026 davigamer987
+# SPDX-License-Identifier: MIT
+#
+# Vulkan driver for Adreno 4xx
+
+fd4vk_entrypoints = custom_target(
+  'fd4vk_entrypoints',
+  input : [vk_entrypoints_gen, vk_api_xml],
+  output : ['fd4vk_entrypoints.h', 'fd4vk_entrypoints.c'],
+  command : [
+    prog_python, '@INPUT0@', '--xml', '@INPUT1@', '--proto', '--weak',
+    '--out-h', '@OUTPUT0@', '--out-c', '@OUTPUT1@', '--prefix', 'fd4vk',
+    '--beta', with_vulkan_beta.to_string(),
+  ],
+  depend_files : vk_entrypoints_gen_depend_files,
+)
+
+libvulkan_freedreno_a4xx = shared_library(
+  'vulkan_freedreno_a4xx',
+  [files('fd4vk_cmd.c', 'fd4vk_device.c'), fd4vk_entrypoints,
+   freedreno_xml_header_files],
+  include_directories : [inc_include, inc_src, inc_freedreno],
+  link_with : [libfreedreno_drm],
+  dependencies : [
+    idep_libfreedreno_common,
+    dep_libdrm,
+    dep_dl,
+    dep_m,
+    dep_thread,
+    idep_vulkan_util,
+    idep_vulkan_runtime,
+    idep_vulkan_wsi_defines,
+    idep_mesautil,
+  ],
+  c_args : [no_override_init_args],
+  gnu_symbol_visibility : 'hidden',
+  link_args : [vulkan_icd_link_args, ld_args_bsymbolic, ld_args_gc_sections, ld_args_build_id],
+  link_depends : vulkan_icd_link_depends,
+  install : false,
+)

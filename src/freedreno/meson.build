@@ -51,4 +51,5 @@ endif
 
 if with_freedreno_vk
   subdir('vulkan')
+  subdir('vulkan_a4xx')
 endif
