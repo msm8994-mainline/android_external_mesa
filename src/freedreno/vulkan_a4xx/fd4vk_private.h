@@ -37,10 +37,13 @@
 #define FD4VK_API_VERSION VK_MAKE_VERSION(1, 0, VK_HEADER_VERSION)
 
 /* Size of each command stream chunk of a command buffer */
-#define FD4VK_CS_CHUNK (16 * 1024)
+#define FD4VK_CS_CHUNK (64 * 1024)
 
-/* maxPushConstantsSize, in bytes */
-#define FD4VK_MAX_PUSH_CONSTANTS 128
+/* Push constant space, in bytes: maxPushConstantsSize is 128, internal
+ * draws use more */
+#define FD4VK_MAX_PUSH_CONSTANTS 256
+
+#define FD4VK_MAX_RTS 8
 
 struct ir3_compiler;
 struct fd4vk_pipeline;
@@ -85,6 +88,16 @@ struct fd4vk_device {
    VkPipelineLayout meta_layout;
    VkPipeline copy_pipeline;
    VkPipeline fill_pipeline;
+
+   /* Shader private memory (VS, FS) and VSC buffers, as fd4_context */
+   struct fd_bo *pvt_bo;
+   struct fd_bo *vsc_bo;
+
+   /* Internal graphics pipelines for render pass loads and clears */
+   VkDescriptorSetLayout gfx_meta_set_layout;
+   VkPipelineLayout gfx_meta_layout;
+   VkPipeline clear_pipeline;
+   VkPipeline restore_pipeline[3]; /* float, uint, sint */
 };
 
 struct fd4vk_device_memory {
@@ -151,6 +164,56 @@ struct fd4vk_sampler {
 struct fd4vk_cs_chunk {
    struct list_head link;
    struct fd_ringbuffer *ring;
+   bool ref; /* another chunk's ring, called again (render pass tiles) */
+};
+
+/* What is bound to one bind point */
+struct fd4vk_desc_state {
+   struct fd4vk_pipeline *pipeline;
+   struct fd4vk_descriptor_set *sets[MESA_VK_MAX_DESCRIPTOR_SETS];
+   uint32_t dyn_offsets[MESA_VK_MAX_DESCRIPTOR_SETS][64];
+};
+
+/* An attachment of the current render pass */
+struct fd4vk_attachment {
+   struct fd4vk_image_view *view;
+   VkAttachmentLoadOp load;
+   VkAttachmentStoreOp store;
+   VkClearValue clear;
+   enum pipe_format format;
+   uint32_t cpp;
+   uint32_t gmem_base;
+};
+
+/* Graphics state of a command buffer */
+struct fd4vk_gfx_state {
+   struct vk_vertex_input_state vi;
+   struct vk_sample_locations_state sl;
+
+   struct {
+      struct fd_bo *bo;
+      uint64_t offset, size;
+   } vb[MESA_VK_MAX_VERTEX_BINDINGS];
+
+   struct {
+      struct fd_bo *bo;
+      uint64_t offset, size;
+      uint32_t index_size;
+   } ib;
+
+   /* Render pass */
+   bool rendering;
+   VkRect2D area;
+   uint32_t color_count;
+   struct fd4vk_attachment color[FD4VK_MAX_RTS];
+   struct fd4vk_attachment zs;
+   bool has_depth, has_stencil;
+   VkAttachmentLoadOp stencil_load;
+   VkAttachmentStoreOp stencil_store;
+
+   /* Command stream of the pass, replayed for every tile */
+   struct list_head pass_chunks;
+   struct fd_ringbuffer *main_ring;
 };
 
 /* A buffer object of a command buffer's upload space */
@@ -170,14 +233,16 @@ struct fd4vk_cmd_buffer {
    struct fd_bo *upload_bo;
    uint8_t *upload_map;
    uint32_t upload_offset, upload_size;
-   bool restored; /* A4xx default state emitted */
+   bool restored;     /* A4xx default state emitted */
+   bool gfx_restored; /* and the graphics defaults */
+   struct list_head retired_chunks; /* recorded passes, reached by IB */
 
-   struct {
-      struct fd4vk_pipeline *pipeline;
-      struct fd4vk_descriptor_set *sets[MESA_VK_MAX_DESCRIPTOR_SETS];
-      uint32_t dyn_offsets[MESA_VK_MAX_DESCRIPTOR_SETS][64];
-      uint32_t push[FD4VK_MAX_PUSH_CONSTANTS / 4];
-   } compute;
+   struct fd4vk_desc_state compute, gfx;
+   uint32_t push[FD4VK_MAX_PUSH_CONSTANTS / 4];
+   struct fd4vk_gfx_state gfx_state;
+
+   /* Where new command stream chunks go: chunks, or the pass's chunks */
+   struct list_head *cur_chunks;
 };
 
 VK_DEFINE_HANDLE_CASTS(fd4vk_instance, vk.base, VkInstance,
@@ -210,6 +275,9 @@ struct fd_ringbuffer *fd4vk_cs_reserve(struct fd4vk_cmd_buffer *cmd,
                                        uint32_t dwords);
 
 void fd4vk_meta_finish(struct fd4vk_device *device);
+void fd4vk_gfx_meta_finish(struct fd4vk_device *device);
+void fd4vk_cmd_bind_graphics_pipeline(struct fd4vk_cmd_buffer *cmd,
+                                      struct fd4vk_pipeline *pipeline);
 
 enum pipe_format fd4vk_pipe_format(VkFormat vk_format,
                                    VkImageAspectFlags aspect);
@@ -221,6 +289,8 @@ void fd4vk_image_view_init(struct fd4vk_image_view *view,
                            VkImageAspectFlags aspects, uint32_t base_level,
                            uint32_t levels, uint32_t base_layer,
                            uint32_t layers, const VkComponentMapping *swizzle);
+
+void fd4vk_cmd_add_ref(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring);
 
 void *fd4vk_cmd_upload(struct fd4vk_cmd_buffer *cmd, uint32_t size,
                        uint32_t align, struct fd_bo **bo, uint32_t *offset);

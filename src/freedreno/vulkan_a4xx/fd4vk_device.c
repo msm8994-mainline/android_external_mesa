@@ -441,6 +441,12 @@ fd4vk_CreateDevice(VkPhysicalDevice physicalDevice,
    vk_device_set_drm_fd(&device->vk, pdev->fd);
    device->vk.command_buffer_ops = &fd4vk_cmd_buffer_ops;
    simple_mtx_init(&device->meta_lock, mtx_plain);
+   device->pvt_bo = fd_bo_new(device->dev, 0x4000, 0, "vk pvt mem");
+   device->vsc_bo = fd_bo_new(device->dev, 0x10000, 0, "vk vsc");
+   if (!device->pvt_bo || !device->vsc_bo) {
+      result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      goto fail_device;
+   }
 
    /* One queue family with one queue */
    const VkDeviceQueueCreateInfo *qci = NULL;
@@ -466,6 +472,10 @@ fd4vk_CreateDevice(VkPhysicalDevice physicalDevice,
    return VK_SUCCESS;
 
 fail_device:
+   if (device->pvt_bo)
+      fd_bo_del(device->pvt_bo);
+   if (device->vsc_bo)
+      fd_bo_del(device->vsc_bo);
    simple_mtx_destroy(&device->meta_lock);
    vk_device_finish(&device->vk);
    vk_free(&device->vk.alloc, device);
@@ -486,7 +496,10 @@ fd4vk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       if (device->queue.last_fence_fd >= 0)
          close(device->queue.last_fence_fd);
    }
+   fd4vk_gfx_meta_finish(device);
    fd4vk_meta_finish(device);
+   fd_bo_del(device->pvt_bo);
+   fd_bo_del(device->vsc_bo);
    simple_mtx_destroy(&device->meta_lock);
    vk_device_finish(&device->vk);
    vk_free(&device->vk.alloc, device);

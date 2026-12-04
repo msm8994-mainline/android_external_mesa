@@ -26,6 +26,7 @@
 #include "vk_format.h"
 #include "vk_pipeline.h"
 #include "vk_pipeline_layout.h"
+#include "vk_graphics_state.h"
 
 #include "fd4vk_copy_spv.h"
 #include "fd4vk_fill_spv.h"
@@ -92,6 +93,14 @@ struct fd4vk_pipeline {
    /* First const register (vec4) of the push constants */
    uint32_t push_base_vec4;
    bool has_push;
+
+   /* Graphics */
+   bool is_graphics;
+   struct ir3_shader *vs_shader, *fs_shader;
+   struct ir3_shader_variant *vs, *fs;
+   struct vk_dynamic_graphics_state dyn;
+   struct vk_vertex_input_state vi;
+   struct vk_sample_locations_state sl;
 };
 
 VK_DEFINE_NONDISP_HANDLE_CASTS(fd4vk_set_layout, vk.base, VkDescriptorSetLayout,
@@ -561,6 +570,67 @@ shared_var_info(const struct glsl_type *type, unsigned *size, unsigned *align)
    *align = comp_size;
 }
 
+/* Descriptor numbering and push constants of a pipeline layout */
+static void
+pipeline_layout_init(struct fd4vk_pipeline *pipeline,
+                     struct vk_pipeline_layout *layout,
+                     struct ir3_compiler *compiler,
+                     struct ir3_shader_options *options)
+{
+   /* SSBO slots and UBO indices: the buffers of each set in order */
+   uint32_t slot = 0, ubo = 0, tex = 0, samp = 0, img = 0;
+   pipeline->set_count = layout->set_count;
+   for (uint32_t s = 0; s < layout->set_count; s++) {
+      struct fd4vk_set_layout *sl = container_of(
+         layout->set_layouts[s], struct fd4vk_set_layout, vk);
+      if (!layout->set_layouts[s])
+         continue;
+      for (uint32_t b = 0; b < sl->binding_count; b++) {
+         VkDescriptorType type = sl->bindings[b].type;
+         uint32_t count = sl->bindings[b].count;
+         pipeline->slot_base[s][b] = slot;
+         pipeline->ubo_base[s][b] = ubo;
+         pipeline->tex_base[s][b] = tex;
+         pipeline->samp_base[s][b] = samp;
+         pipeline->img_base[s][b] = img;
+         if (fd4vk_is_ssbo(type))
+            slot += count;
+         else if (fd4vk_is_ubo(type))
+            ubo += count;
+         if (fd4vk_is_texture(type))
+            tex += count;
+         if (fd4vk_is_sampler(type))
+            samp += count;
+         if (fd4vk_is_image(type))
+            img += count;
+      }
+   }
+   pipeline->ssbo_count = slot;
+   pipeline->ubo_count = ubo;
+   pipeline->tex_count = tex;
+   pipeline->samp_count = samp;
+   pipeline->img_count = img;
+
+   uint32_t push_size = 0;
+   for (uint32_t r = 0; r < layout->push_range_count; r++)
+      push_size = MAX2(push_size, layout->push_ranges[r].offset +
+                                     layout->push_ranges[r].size);
+   pipeline->has_push = push_size > 0;
+
+   *options = (struct ir3_shader_options) {
+      .api_wavesize = IR3_SINGLE_OR_DOUBLE,
+      .real_wavesize = IR3_SINGLE_OR_DOUBLE,
+   };
+   if (pipeline->has_push) {
+      ir3_const_alloc(&options->const_allocs, IR3_CONST_ALLOC_PUSH_CONSTS,
+                      align(DIV_ROUND_UP(FD4VK_MAX_PUSH_CONSTANTS, 16),
+                            compiler->const_upload_unit),
+                      compiler->const_upload_unit);
+      pipeline->push_base_vec4 =
+         options->const_allocs.consts[IR3_CONST_ALLOC_PUSH_CONSTS].offset_vec4;
+   }
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 fd4vk_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
                              uint32_t count,
@@ -587,58 +657,8 @@ fd4vk_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
          break;
       }
 
-      /* SSBO slots and UBO indices: the buffers of each set in order */
-      uint32_t slot = 0, ubo = 0, tex = 0, samp = 0, img = 0;
-      pipeline->set_count = layout->set_count;
-      for (uint32_t s = 0; s < layout->set_count; s++) {
-         struct fd4vk_set_layout *sl = container_of(
-            layout->set_layouts[s], struct fd4vk_set_layout, vk);
-         if (!layout->set_layouts[s])
-            continue;
-         for (uint32_t b = 0; b < sl->binding_count; b++) {
-            VkDescriptorType type = sl->bindings[b].type;
-            uint32_t count = sl->bindings[b].count;
-            pipeline->slot_base[s][b] = slot;
-            pipeline->ubo_base[s][b] = ubo;
-            pipeline->tex_base[s][b] = tex;
-            pipeline->samp_base[s][b] = samp;
-            pipeline->img_base[s][b] = img;
-            if (fd4vk_is_ssbo(type))
-               slot += count;
-            else if (fd4vk_is_ubo(type))
-               ubo += count;
-            if (fd4vk_is_texture(type))
-               tex += count;
-            if (fd4vk_is_sampler(type))
-               samp += count;
-            if (fd4vk_is_image(type))
-               img += count;
-         }
-      }
-      pipeline->ssbo_count = slot;
-      pipeline->ubo_count = ubo;
-      pipeline->tex_count = tex;
-      pipeline->samp_count = samp;
-      pipeline->img_count = img;
-
-      uint32_t push_size = 0;
-      for (uint32_t r = 0; r < layout->push_range_count; r++)
-         push_size = MAX2(push_size, layout->push_ranges[r].offset +
-                                        layout->push_ranges[r].size);
-      pipeline->has_push = push_size > 0;
-
-      struct ir3_shader_options options = {
-         .api_wavesize = IR3_SINGLE_OR_DOUBLE,
-         .real_wavesize = IR3_SINGLE_OR_DOUBLE,
-      };
-      if (pipeline->has_push) {
-         ir3_const_alloc(&options.const_allocs, IR3_CONST_ALLOC_PUSH_CONSTS,
-                         align(DIV_ROUND_UP(FD4VK_MAX_PUSH_CONSTANTS, 16),
-                               compiler->const_upload_unit),
-                         compiler->const_upload_unit);
-         pipeline->push_base_vec4 =
-            options.const_allocs.consts[IR3_CONST_ALLOC_PUSH_CONSTS].offset_vec4;
-      }
+      struct ir3_shader_options options;
+      pipeline_layout_init(pipeline, layout, compiler, &options);
 
       const struct spirv_to_nir_options spirv_options = {
          .environment = NIR_SPIRV_VULKAN,
@@ -728,13 +748,19 @@ fd4vk_DestroyPipeline(VkDevice _device, VkPipeline _pipeline,
 
    if (!pipeline)
       return;
-   for (struct ir3_shader_variant *v = pipeline->shader->variants; v;
-        v = v->next) {
-      if (v->bo)
-         fd_bo_del(v->bo);
-      v->bo = NULL;
+   struct ir3_shader *shaders[3] = {
+      pipeline->shader, pipeline->vs_shader, pipeline->fs_shader,
+   };
+   for (unsigned i = 0; i < 3; i++) {
+      if (!shaders[i])
+         continue;
+      for (struct ir3_shader_variant *v = shaders[i]->variants; v; v = v->next) {
+         if (v->bo)
+            fd_bo_del(v->bo);
+         v->bo = NULL;
+      }
+      ir3_shader_destroy(shaders[i]);
    }
-   ir3_shader_destroy(pipeline->shader);
    vk_object_free(&device->vk, pAllocator, pipeline);
 }
 
@@ -750,6 +776,8 @@ fd4vk_CmdBindPipeline(VkCommandBuffer commandBuffer,
 
    if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE)
       cmd->compute.pipeline = pipeline;
+   else
+      fd4vk_cmd_bind_graphics_pipeline(cmd, pipeline);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -762,24 +790,23 @@ fd4vk_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
                             const uint32_t *pDynamicOffsets)
 {
    VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+   struct fd4vk_desc_state *ds =
+      pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE ? &cmd->compute
+                                                          : &cmd->gfx;
    uint32_t dyn = 0;
-
-   if (pipelineBindPoint != VK_PIPELINE_BIND_POINT_COMPUTE)
-      return;
 
    for (uint32_t i = 0; i < setCount; i++) {
       VK_FROM_HANDLE(fd4vk_descriptor_set, set, pDescriptorSets[i]);
       uint32_t s = firstSet + i;
 
-      cmd->compute.sets[s] = set;
-      memset(cmd->compute.dyn_offsets[s], 0,
-             sizeof(cmd->compute.dyn_offsets[s]));
+      ds->sets[s] = set;
+      memset(ds->dyn_offsets[s], 0, sizeof(ds->dyn_offsets[s]));
       for (uint32_t b = 0; set && b < set->layout->binding_count; b++) {
          const struct fd4vk_set_binding *sb = &set->layout->bindings[b];
          if (!fd4vk_is_dynamic(sb->type))
             continue;
          for (uint32_t e = 0; e < sb->count && dyn < dynamicOffsetCount; e++)
-            cmd->compute.dyn_offsets[s][sb->first + e] = pDynamicOffsets[dyn++];
+            ds->dyn_offsets[s][sb->first + e] = pDynamicOffsets[dyn++];
       }
    }
 }
@@ -914,7 +941,8 @@ emit_cs_program(struct fd_ringbuffer *ring, const struct ir3_shader_variant *v)
 }
 
 static void
-emit_immediates(struct fd_ringbuffer *ring, const struct ir3_shader_variant *v)
+emit_immediates(struct fd_ringbuffer *ring, enum a4xx_state_block sb,
+                const struct ir3_shader_variant *v)
 {
    const struct ir3_const_state *cs = ir3_const_state(v);
    uint32_t base = cs->allocs.max_const_offset_vec4;
@@ -929,7 +957,7 @@ emit_immediates(struct fd_ringbuffer *ring, const struct ir3_shader_variant *v)
    OUT_PKT3(ring, CP_LOAD_STATE4, 2 + size);
    OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(base / 4) |
                      CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
-                     CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_SHADER) |
+                     CP_LOAD_STATE4_0_STATE_BLOCK(sb) |
                      CP_LOAD_STATE4_0_NUM_UNIT(size / 4));
    OUT_RING(ring, CP_LOAD_STATE4_1_EXT_SRC_ADDR(0) |
                      CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
@@ -939,13 +967,13 @@ emit_immediates(struct fd_ringbuffer *ring, const struct ir3_shader_variant *v)
 
 /* The bound buffers of one kind, in the pipeline's slot order */
 static void
-gather_buffers(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline,
+gather_buffers(const struct fd4vk_desc_state *ds, struct fd4vk_pipeline *pipeline,
                bool ubo, struct fd4vk_descriptor *descs, uint32_t count)
 {
    memset(descs, 0, count * sizeof(*descs));
 
-   for (uint32_t s = 0; s < pipeline->set_count; s++) {
-      struct fd4vk_descriptor_set *set = cmd->compute.sets[s];
+   for (uint32_t s = 0; ds && s < pipeline->set_count; s++) {
+      struct fd4vk_descriptor_set *set = ds->sets[s];
       if (!set)
          continue;
       for (uint32_t b = 0; b < set->layout->binding_count; b++) {
@@ -958,20 +986,20 @@ gather_buffers(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline,
             if (slot >= count)
                continue;
             descs[slot] = set->descs[sb->first + e];
-            descs[slot].offset += cmd->compute.dyn_offsets[s][sb->first + e];
+            descs[slot].offset += ds->dyn_offsets[s][sb->first + e];
          }
       }
    }
 }
 
 static void
-emit_const_direct(struct fd_ringbuffer *ring, uint32_t vec4, uint32_t dwords,
-                  const uint32_t *data)
+emit_const_direct(struct fd_ringbuffer *ring, enum a4xx_state_block sb,
+                  uint32_t vec4, uint32_t dwords, const uint32_t *data)
 {
    OUT_PKT3(ring, CP_LOAD_STATE4, 2 + dwords);
    OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(vec4) |
                      CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
-                     CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_SHADER) |
+                     CP_LOAD_STATE4_0_STATE_BLOCK(sb) |
                      CP_LOAD_STATE4_0_NUM_UNIT(dwords / 4));
    OUT_RING(ring, CP_LOAD_STATE4_1_EXT_SRC_ADDR(0) |
                      CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
@@ -983,6 +1011,7 @@ emit_const_direct(struct fd_ringbuffer *ring, uint32_t vec4, uint32_t dwords,
  * file, as ir3_emit_user_consts() and ir3_emit_ubos() */
 static void
 emit_consts(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
+            enum a4xx_state_block sb, const struct fd4vk_desc_state *ds,
             struct fd4vk_pipeline *pipeline,
             const struct ir3_shader_variant *v, const uint32_t *push)
 {
@@ -996,10 +1025,10 @@ emit_consts(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
                             v->constlen)) {
       uint32_t dwords = MIN2(FD4VK_MAX_PUSH_CONSTANTS / 4,
                              (v->constlen - pipeline->push_base_vec4) * 4);
-      emit_const_direct(ring, pipeline->push_base_vec4, dwords, push);
+      emit_const_direct(ring, sb, pipeline->push_base_vec4, dwords, push);
    }
 
-   gather_buffers(cmd, pipeline, true, ubos, num_ubos);
+   gather_buffers(ds, pipeline, true, ubos, num_ubos);
    if (cs->consts_ubo.idx >= 0 && cs->consts_ubo.idx < (int)num_ubos) {
       ubos[cs->consts_ubo.idx] = (struct fd4vk_descriptor) {
          .bo = v->bo,
@@ -1024,7 +1053,7 @@ emit_consts(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
       OUT_PKT3(ring, CP_LOAD_STATE4, 2);
       OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(r->offset / 16) |
                         CP_LOAD_STATE4_0_STATE_SRC(SS4_INDIRECT) |
-                        CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_SHADER) |
+                        CP_LOAD_STATE4_0_STATE_BLOCK(sb) |
                         CP_LOAD_STATE4_0_NUM_UNIT(size / 16));
       OUT_RELOC(ring, ubos[idx].bo, src,
                 CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS), 0);
@@ -1039,7 +1068,7 @@ emit_consts(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
       OUT_PKT3(ring, CP_LOAD_STATE4, 2 + anum);
       OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(base) |
                         CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
-                        CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_SHADER) |
+                        CP_LOAD_STATE4_0_STATE_BLOCK(sb) |
                         CP_LOAD_STATE4_0_NUM_UNIT(anum / 4));
       OUT_RING(ring, CP_LOAD_STATE4_1_EXT_SRC_ADDR(0) |
                         CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
@@ -1060,13 +1089,13 @@ fd4vk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
 
    if (pInfo->offset + pInfo->size > FD4VK_MAX_PUSH_CONSTANTS)
       return;
-   memcpy((uint8_t *)cmd->compute.push + pInfo->offset, pInfo->pValues,
+   memcpy((uint8_t *)cmd->push + pInfo->offset, pInfo->pValues,
           pInfo->size);
 }
 
 /* As emit_ssbos() in fd4_emit.c */
 static void
-emit_ssbos(struct fd_ringbuffer *ring, uint32_t count,
+emit_ssbos(struct fd_ringbuffer *ring, enum a4xx_state_block sb, uint32_t count,
            const struct fd4vk_descriptor *descs)
 {
    if (!count)
@@ -1075,7 +1104,7 @@ emit_ssbos(struct fd_ringbuffer *ring, uint32_t count,
    OUT_PKT3(ring, CP_LOAD_STATE4, 2 + 4 * count);
    OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(0) |
                      CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
-                     CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_SSBO) |
+                     CP_LOAD_STATE4_0_STATE_BLOCK(sb) |
                      CP_LOAD_STATE4_0_NUM_UNIT(count));
    OUT_RING(ring, CP_LOAD_STATE4_1_STATE_TYPE(0) |
                      CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
@@ -1093,7 +1122,7 @@ emit_ssbos(struct fd_ringbuffer *ring, uint32_t count,
    OUT_PKT3(ring, CP_LOAD_STATE4, 2 + 2 * count);
    OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(0) |
                      CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
-                     CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_SSBO) |
+                     CP_LOAD_STATE4_0_STATE_BLOCK(sb) |
                      CP_LOAD_STATE4_0_NUM_UNIT(count));
    OUT_RING(ring, CP_LOAD_STATE4_1_STATE_TYPE(1) |
                      CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
@@ -1117,13 +1146,13 @@ struct fd4vk_bound {
 };
 
 static void
-gather_textures(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline,
+gather_textures(const struct fd4vk_desc_state *ds, struct fd4vk_pipeline *pipeline,
                 struct fd4vk_bound *bound)
 {
    memset(bound, 0, sizeof(*bound));
 
    for (uint32_t s = 0; s < pipeline->set_count; s++) {
-      struct fd4vk_descriptor_set *set = cmd->compute.sets[s];
+      struct fd4vk_descriptor_set *set = ds->sets[s];
       if (!set)
          continue;
       for (uint32_t b = 0; b < set->layout->binding_count; b++) {
@@ -1379,6 +1408,7 @@ emit_images(struct fd_ringbuffer *ring, enum a4xx_state_block texsb,
 
 static void
 emit_dispatch(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline,
+              const struct fd4vk_desc_state *ds,
               const struct fd4vk_descriptor *ssbos,
               const struct fd4vk_bound *bound, const uint32_t *push,
               uint32_t baseX, uint32_t baseY, uint32_t baseZ, uint32_t x,
@@ -1415,10 +1445,10 @@ emit_dispatch(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline,
                      pipeline->img_count ? 0x80
                                          : pipeline->tex_count + v->tg4.count));
 
-   emit_ssbos(ring, ssbo_count, ssbos);
+   emit_ssbos(ring, SB4_CS_SSBO, ssbo_count, ssbos);
    emit_images(ring, SB4_CS_TEX, SB4_CS_SSBO, v, pipeline, bound);
-   emit_consts(cmd, ring, pipeline, v, push);
-   emit_immediates(ring, v);
+   emit_consts(cmd, ring, SB4_CS_SHADER, ds, pipeline, v, push);
+   emit_immediates(ring, SB4_CS_SHADER, v);
 
    const uint32_t *ls = pipeline->local_size;
    OUT_PKT0(ring, REG_A4XX_HLSQ_CL_NDRANGE_0, 7);
@@ -1454,11 +1484,11 @@ fd4vk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseX,
 
    struct fd4vk_bound bound;
 
-   gather_buffers(cmd, pipeline, false, ssbos,
+   gather_buffers(&cmd->compute, pipeline, false, ssbos,
                   MIN2(pipeline->ssbo_count, FD4VK_MAX_SSBOS));
-   gather_textures(cmd, pipeline, &bound);
-   emit_dispatch(cmd, pipeline, ssbos, &bound, cmd->compute.push, baseX, baseY,
-                 baseZ, x, y, z);
+   gather_textures(&cmd->compute, pipeline, &bound);
+   emit_dispatch(cmd, pipeline, &cmd->compute, ssbos, &bound, cmd->push, baseX,
+                 baseY, baseZ, x, y, z);
 }
 
 /* Internal pipelines */
@@ -1613,7 +1643,7 @@ meta_copy_rows(struct fd4vk_cmd_buffer *cmd, const struct fd4vk_rows *src,
    };
    uint32_t dwords = DIV_ROUND_UP(row_bytes + 3, 4) + 1;
 
-   emit_dispatch(cmd, copy, ssbos, NULL, push, 0, 0, 0,
+   emit_dispatch(cmd, copy, NULL, ssbos, NULL, push, 0, 0, 0,
                  DIV_ROUND_UP(dwords, 64), rows, layers);
 }
 
@@ -1641,7 +1671,7 @@ meta_fill_rows(struct fd4vk_cmd_buffer *cmd, const struct fd4vk_rows *dst,
    };
    uint32_t dwords = DIV_ROUND_UP(row_bytes + 3, 4) + 1;
 
-   emit_dispatch(cmd, fill, ssbos, NULL, push, 0, 0, 0,
+   emit_dispatch(cmd, fill, NULL, ssbos, NULL, push, 0, 0, 0,
                  DIV_ROUND_UP(dwords, 64), rows, layers);
 }
 
@@ -1892,3 +1922,5 @@ fd4vk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage _image,
                          mask);
    }
 }
+
+#include "fd4vk_gfx.inc"

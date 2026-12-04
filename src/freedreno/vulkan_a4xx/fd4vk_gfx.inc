@@ -1,0 +1,2172 @@
+
+/*
+ * Graphics: pipelines, draws and render passes. Draw state is emitted as
+ * fd4_emit_state() and fd4_program_emit() do, from the Vulkan dynamic state.
+ * Render passes are recorded into their own command stream, which is
+ * replayed for every GMEM tile between the tile's loads/clears and its
+ * resolves to memory, as fd4_gmem.c does (depth only lives in GMEM on A4xx).
+ */
+
+#include "fd4vk_rect_spv.h"
+#include "fd4vk_clear_spv.h"
+#include "fd4vk_restore_f_spv.h"
+#include "fd4vk_restore_u_spv.h"
+#include "fd4vk_restore_i_spv.h"
+
+#define CONDREG(r, val) COND((r) != regid(63, 0), (val))
+
+/* Shaders */
+
+/* NIR of a graphics stage, lowered like compute shaders plus I/O */
+static nir_shader *
+gfx_stage_to_nir(struct fd4vk_device *device, struct fd4vk_pipeline *pipeline,
+                 const VkPipelineShaderStageCreateInfo *stage, VkResult *result)
+{
+   struct ir3_compiler *compiler = device->pdev->compiler;
+   const struct spirv_to_nir_options spirv_options = {
+      .environment = NIR_SPIRV_VULKAN,
+      .ubo_addr_format = nir_address_format_32bit_index_offset,
+      .ssbo_addr_format = nir_address_format_32bit_index_offset,
+      .phys_ssbo_addr_format = nir_address_format_64bit_global,
+      .push_const_addr_format = nir_address_format_32bit_offset,
+      .shared_addr_format = nir_address_format_32bit_offset,
+   };
+   nir_shader *nir;
+
+   *result = vk_pipeline_shader_stage_to_nir(
+      &device->vk, 0, stage, &spirv_options,
+      ir3_get_compiler_options(compiler), NULL, &nir);
+   if (*result != VK_SUCCESS)
+      return NULL;
+
+   NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   NIR_PASS(_, nir, nir_lower_system_values);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_descriptor_intrin,
+            nir_metadata_control_flow, pipeline);
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo | nir_var_mem_ubo,
+            nir_address_format_32bit_index_offset);
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
+            nir_address_format_32bit_offset);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_push_constant,
+            nir_metadata_control_flow, pipeline);
+   NIR_PASS(_, nir, nir_shader_tex_pass, lower_tex_deref,
+            nir_metadata_control_flow, pipeline);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_image_deref,
+            nir_metadata_control_flow, pipeline);
+   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_uniform | nir_var_image,
+            NULL);
+
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      const nir_input_attachment_options att = {
+         .use_fragcoord_sysval = true,
+         .use_layer_id_sysval = false,
+      };
+      NIR_PASS(_, nir, nir_lower_input_attachments, &att);
+   }
+
+   ir3_nir_lower_io_vars_to_temporaries(nir);
+   nir_assign_io_var_locations(nir, nir_var_shader_in, &nir->num_inputs,
+                               nir->info.stage);
+   nir_assign_io_var_locations(nir, nir_var_shader_out, &nir->num_outputs,
+                               nir->info.stage);
+
+   nir->info.num_ubos = pipeline->ubo_count;
+   nir->info.num_ssbos = pipeline->ssbo_count;
+   nir->info.num_textures = pipeline->tex_count;
+   nir->info.num_images = pipeline->img_count;
+   nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+
+   struct ir3_shader_nir_options nir_options = { 0 };
+   ir3_finalize_nir(compiler, &nir_options, nir);
+   return nir;
+}
+
+/* An empty fragment shader for pipelines without one */
+static nir_shader *
+empty_fs(struct fd4vk_device *device)
+{
+   nir_builder b = nir_builder_init_simple_shader(
+      MESA_SHADER_FRAGMENT, ir3_get_compiler_options(device->pdev->compiler),
+      "fd4vk empty fs");
+   struct ir3_shader_nir_options nir_options = { 0 };
+   ir3_finalize_nir(device->pdev->compiler, &nir_options, b.shader);
+   return b.shader;
+}
+
+static struct ir3_shader_variant *
+gfx_variant(struct fd4vk_device *device, struct ir3_shader *shader,
+            const struct ir3_shader_key *key)
+{
+   bool created;
+   struct ir3_shader_variant *v =
+      ir3_shader_get_variant(shader, key, false, false, &created);
+   if (v && !fd4vk_variant_upload(device, v))
+      return NULL;
+   return v;
+}
+
+/* Compile the stages of a graphics pipeline; mapping and push constants
+ * come from the layout, as for compute */
+static VkResult
+gfx_pipeline_compile(struct fd4vk_device *device,
+                     struct fd4vk_pipeline *pipeline,
+                     struct vk_pipeline_layout *layout,
+                     const VkPipelineShaderStageCreateInfo *vs_info,
+                     const VkPipelineShaderStageCreateInfo *fs_info)
+{
+   struct ir3_compiler *compiler = device->pdev->compiler;
+   struct ir3_shader_options options;
+   VkResult result = VK_SUCCESS;
+
+   pipeline_layout_init(pipeline, layout, compiler, &options);
+
+   nir_shader *vs = gfx_stage_to_nir(device, pipeline, vs_info, &result);
+   if (!vs)
+      return result;
+   nir_shader *fs = fs_info ? gfx_stage_to_nir(device, pipeline, fs_info, &result)
+                            : empty_fs(device);
+   if (!fs) {
+      ralloc_free(vs);
+      return result;
+   }
+
+   pipeline->vs_shader = ir3_shader_from_nir(compiler, vs, &options, NULL);
+   pipeline->fs_shader = ir3_shader_from_nir(compiler, fs, &options, NULL);
+
+   const struct ir3_shader_key key = { 0 };
+   pipeline->vs = gfx_variant(device, pipeline->vs_shader, &key);
+   pipeline->fs = gfx_variant(device, pipeline->fs_shader, &key);
+   if (!pipeline->vs || !pipeline->fs)
+      return vk_error(device, VK_ERROR_UNKNOWN);
+
+   pipeline->uses_tg4 = pipeline->vs->tg4.count || pipeline->fs->tg4.count;
+   pipeline->is_graphics = true;
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+fd4vk_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache cache,
+                              uint32_t count,
+                              const VkGraphicsPipelineCreateInfo *pCreateInfos,
+                              const VkAllocationCallbacks *pAllocator,
+                              VkPipeline *pPipelines)
+{
+   VK_FROM_HANDLE(fd4vk_device, device, _device);
+   VkResult result = VK_SUCCESS;
+
+   for (uint32_t i = 0; i < count; i++)
+      pPipelines[i] = VK_NULL_HANDLE;
+
+   for (uint32_t i = 0; i < count; i++) {
+      const VkGraphicsPipelineCreateInfo *ci = &pCreateInfos[i];
+      VK_FROM_HANDLE(vk_pipeline_layout, layout, ci->layout);
+      const VkPipelineShaderStageCreateInfo *vs = NULL, *fs = NULL;
+
+      for (uint32_t s = 0; s < ci->stageCount; s++) {
+         if (ci->pStages[s].stage == VK_SHADER_STAGE_VERTEX_BIT)
+            vs = &ci->pStages[s];
+         else if (ci->pStages[s].stage == VK_SHADER_STAGE_FRAGMENT_BIT)
+            fs = &ci->pStages[s];
+      }
+      if (!vs) {
+         result = vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
+         break;
+      }
+
+      struct fd4vk_pipeline *pipeline =
+         vk_object_zalloc(&device->vk, pAllocator, sizeof(*pipeline),
+                          VK_OBJECT_TYPE_PIPELINE);
+      if (!pipeline) {
+         result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         break;
+      }
+
+      struct vk_graphics_pipeline_all_state all;
+      struct vk_graphics_pipeline_state state = { 0 };
+      result = vk_graphics_pipeline_state_fill(&device->vk, &state, ci, NULL,
+                                               0, &all, NULL, 0, NULL);
+      if (result == VK_SUCCESS)
+         result = gfx_pipeline_compile(device, pipeline, layout, vs, fs);
+      if (result != VK_SUCCESS) {
+         fd4vk_DestroyPipeline(_device, fd4vk_pipeline_to_handle(pipeline),
+                               pAllocator);
+         break;
+      }
+
+      vk_dynamic_graphics_state_init(&pipeline->dyn);
+      pipeline->dyn.vi = &pipeline->vi;
+      pipeline->dyn.ms.sample_locations = &pipeline->sl;
+      vk_dynamic_graphics_state_fill(&pipeline->dyn, &state);
+
+      pPipelines[i] = fd4vk_pipeline_to_handle(pipeline);
+   }
+
+   return result;
+}
+
+void
+fd4vk_cmd_bind_graphics_pipeline(struct fd4vk_cmd_buffer *cmd,
+                                 struct fd4vk_pipeline *pipeline)
+{
+   cmd->gfx.pipeline = pipeline;
+   vk_cmd_set_dynamic_graphics_state(&cmd->vk, &pipeline->dyn);
+}
+
+/* Vertex and index buffers */
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_CmdBindVertexBuffers2(VkCommandBuffer commandBuffer,
+                            uint32_t firstBinding, uint32_t bindingCount,
+                            const VkBuffer *pBuffers,
+                            const VkDeviceSize *pOffsets,
+                            const VkDeviceSize *pSizes,
+                            const VkDeviceSize *pStrides)
+{
+   VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+
+   if (pStrides)
+      vk_cmd_set_vertex_binding_strides(&cmd->vk, firstBinding, bindingCount,
+                                        pStrides);
+
+   for (uint32_t i = 0; i < bindingCount; i++) {
+      VK_FROM_HANDLE(fd4vk_buffer, buffer, pBuffers[i]);
+      uint32_t b = firstBinding + i;
+
+      if (!buffer) {
+         cmd->gfx_state.vb[b].bo = NULL;
+         continue;
+      }
+      cmd->gfx_state.vb[b].bo = buffer->mem->bo;
+      cmd->gfx_state.vb[b].offset = buffer->offset + pOffsets[i];
+      cmd->gfx_state.vb[b].size = vk_buffer_range(
+         &buffer->vk, pOffsets[i], pSizes ? pSizes[i] : VK_WHOLE_SIZE);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_CmdBindIndexBuffer2KHR(VkCommandBuffer commandBuffer, VkBuffer _buffer,
+                             VkDeviceSize offset, VkDeviceSize size,
+                             VkIndexType indexType)
+{
+   VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(fd4vk_buffer, buffer, _buffer);
+
+   cmd->gfx_state.ib.bo = buffer ? buffer->mem->bo : NULL;
+   cmd->gfx_state.ib.offset = buffer ? buffer->offset + offset : 0;
+   cmd->gfx_state.ib.size = buffer ? vk_buffer_range(&buffer->vk, offset, size) : 0;
+   cmd->gfx_state.ib.index_size = vk_index_type_to_bytes(indexType);
+}
+
+/* Program, as fd4_program_emit() */
+
+struct fd4vk_mrt {
+   enum pipe_format format; /* PIPE_FORMAT_NONE: unused */
+   bool decode_srgb;
+};
+
+static void
+emit_shader_preload(struct fd_ringbuffer *ring, const struct ir3_shader_variant *v,
+                    enum a4xx_state_block sb)
+{
+   OUT_PKT3(ring, CP_LOAD_STATE4, 2);
+   OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(0) |
+                     CP_LOAD_STATE4_0_STATE_SRC(SS4_INDIRECT) |
+                     CP_LOAD_STATE4_0_STATE_BLOCK(sb) |
+                     CP_LOAD_STATE4_0_NUM_UNIT(v->instrlen));
+   OUT_RELOC(ring, v->bo, 0, CP_LOAD_STATE4_1_STATE_TYPE(ST4_SHADER), 0);
+}
+
+static void
+emit_program(struct fd_ringbuffer *ring, const struct ir3_shader_variant *vs,
+             const struct ir3_shader_variant *fs, uint32_t nr,
+             const struct fd4vk_mrt *mrts, bool flat_shade)
+{
+   enum { VS, FS };
+   uint32_t constlen[2], constoff[2], instrlen[2], instroff[2];
+   uint32_t color_regid[8];
+   enum a3xx_threadsize fssz = fs->info.double_threadsize ? FOUR_QUADS : TWO_QUADS;
+
+   instrlen[VS] = vs->instrlen;
+   instrlen[FS] = fs->instrlen;
+   if (instrlen[VS] + instrlen[FS] > 64) {
+      if (instrlen[FS] < 64)
+         instrlen[VS] = 0;
+      else if (instrlen[VS] < 64)
+         instrlen[FS] = 0;
+      else
+         instrlen[VS] = instrlen[FS] = 0;
+   }
+   constlen[VS] = 66;
+   constlen[FS] = 128 - constlen[VS];
+   instroff[VS] = 0;
+   constoff[VS] = 0;
+   instroff[FS] = 64 - instrlen[FS];
+   constoff[FS] = constlen[VS];
+
+   uint32_t pos_regid = ir3_find_output_regid(vs, VARYING_SLOT_POS);
+   if (pos_regid == regid(63, 0))
+      pos_regid = regid(0, 0);
+   uint32_t posz_regid = ir3_find_output_regid(fs, FRAG_RESULT_DEPTH);
+   uint32_t psize_regid = ir3_find_output_regid(vs, VARYING_SLOT_PSIZ);
+   for (unsigned i = 0; i < 8; i++)
+      color_regid[i] = ir3_find_output_regid(fs, FRAG_RESULT_DATA0 + i);
+
+   uint32_t samp_id_regid = ir3_find_sysval_regid(fs, SYSTEM_VALUE_SAMPLE_ID);
+   uint32_t samp_mask_regid =
+      ir3_find_sysval_regid(fs, SYSTEM_VALUE_SAMPLE_MASK_IN);
+   uint32_t face_regid = ir3_find_sysval_regid(fs, SYSTEM_VALUE_FRONT_FACE);
+   uint32_t coord_regid = ir3_find_sysval_regid(fs, SYSTEM_VALUE_FRAG_COORD);
+   uint32_t zwcoord_regid =
+      coord_regid == regid(63, 0) ? regid(63, 0) : coord_regid + 2;
+   uint32_t ij_regid[IJ_COUNT];
+   for (unsigned i = 0; i < IJ_COUNT; i++)
+      ij_regid[i] =
+         ir3_find_sysval_regid(fs, SYSTEM_VALUE_BARYCENTRIC_PERSP_PIXEL + i);
+
+   OUT_PKT0(ring, REG_A4XX_HLSQ_UPDATE_CONTROL, 1);
+   OUT_RING(ring, 0x00000003);
+
+   OUT_PKT0(ring, REG_A4XX_HLSQ_CONTROL_0_REG, 5);
+   OUT_RING(ring, A4XX_HLSQ_CONTROL_0_REG_FSTHREADSIZE(fssz) |
+                     A4XX_HLSQ_CONTROL_0_REG_CONSTMODE(1) |
+                     A4XX_HLSQ_CONTROL_0_REG_FSSUPERTHREADENABLE |
+                     A4XX_HLSQ_CONTROL_0_REG_SPSHADERRESTART |
+                     A4XX_HLSQ_CONTROL_0_REG_SPCONSTFULLUPDATE);
+   OUT_RING(ring, A4XX_HLSQ_CONTROL_1_REG_VSTHREADSIZE(TWO_QUADS) |
+                     A4XX_HLSQ_CONTROL_1_REG_VSSUPERTHREADENABLE |
+                     A4XX_HLSQ_CONTROL_1_REG_COORDREGID(coord_regid) |
+                     A4XX_HLSQ_CONTROL_1_REG_ZWCOORDREGID(zwcoord_regid));
+   OUT_RING(ring, A4XX_HLSQ_CONTROL_2_REG_PRIMALLOCTHRESHOLD(63) |
+                     A4XX_HLSQ_CONTROL_2_REG_SAMPLEID_REGID(samp_id_regid) |
+                     A4XX_HLSQ_CONTROL_2_REG_SAMPLEMASK_REGID(samp_mask_regid) |
+                     A4XX_HLSQ_CONTROL_2_REG_FACEREGID(face_regid));
+   OUT_RING(ring,
+            A4XX_HLSQ_CONTROL_3_REG_IJ_PERSP_PIXEL(ij_regid[IJ_PERSP_PIXEL]) |
+               A4XX_HLSQ_CONTROL_3_REG_IJ_LINEAR_PIXEL(ij_regid[IJ_LINEAR_PIXEL]) |
+               A4XX_HLSQ_CONTROL_3_REG_IJ_PERSP_CENTROID(ij_regid[IJ_PERSP_CENTROID]) |
+               A4XX_HLSQ_CONTROL_3_REG_IJ_LINEAR_CENTROID(ij_regid[IJ_LINEAR_CENTROID]));
+   OUT_RING(ring, 0x00fcfcfc);
+
+   OUT_PKT0(ring, REG_A4XX_HLSQ_VS_CONTROL_REG, 5);
+   OUT_RING(ring, A4XX_HLSQ_VS_CONTROL_REG_CONSTLENGTH(constlen[VS]) |
+                     A4XX_HLSQ_VS_CONTROL_REG_CONSTOBJECTOFFSET(constoff[VS]) |
+                     COND(vs->has_ssbo, A4XX_HLSQ_VS_CONTROL_REG_SSBO_ENABLE) |
+                     A4XX_HLSQ_VS_CONTROL_REG_ENABLED |
+                     A4XX_HLSQ_VS_CONTROL_REG_INSTRLENGTH(instrlen[VS]) |
+                     A4XX_HLSQ_VS_CONTROL_REG_SHADEROBJOFFSET(instroff[VS]));
+   OUT_RING(ring, A4XX_HLSQ_FS_CONTROL_REG_CONSTLENGTH(constlen[FS]) |
+                     A4XX_HLSQ_FS_CONTROL_REG_CONSTOBJECTOFFSET(constoff[FS]) |
+                     COND(fs->has_ssbo, A4XX_HLSQ_FS_CONTROL_REG_SSBO_ENABLE) |
+                     A4XX_HLSQ_FS_CONTROL_REG_ENABLED |
+                     A4XX_HLSQ_FS_CONTROL_REG_INSTRLENGTH(instrlen[FS]) |
+                     A4XX_HLSQ_FS_CONTROL_REG_SHADEROBJOFFSET(instroff[FS]));
+   OUT_RING(ring, A4XX_HLSQ_HS_CONTROL_REG_CONSTOBJECTOFFSET(constoff[FS]) |
+                     A4XX_HLSQ_HS_CONTROL_REG_SHADEROBJOFFSET(instroff[FS]));
+   OUT_RING(ring, A4XX_HLSQ_DS_CONTROL_REG_CONSTOBJECTOFFSET(constoff[FS]) |
+                     A4XX_HLSQ_DS_CONTROL_REG_SHADEROBJOFFSET(instroff[FS]));
+   OUT_RING(ring, A4XX_HLSQ_GS_CONTROL_REG_CONSTOBJECTOFFSET(constoff[FS]) |
+                     A4XX_HLSQ_GS_CONTROL_REG_SHADEROBJOFFSET(instroff[FS]));
+
+   OUT_PKT0(ring, REG_A4XX_SP_SP_CTRL_REG, 1);
+   OUT_RING(ring, 0x140010);
+
+   OUT_PKT0(ring, REG_A4XX_SP_INSTR_CACHE_CTRL, 1);
+   OUT_RING(ring, 0x7f |
+                     COND(instrlen[VS], A4XX_SP_INSTR_CACHE_CTRL_VS_BUFFER) |
+                     COND(instrlen[FS], A4XX_SP_INSTR_CACHE_CTRL_FS_BUFFER) |
+                     COND(instrlen[VS] && instrlen[FS],
+                          A4XX_SP_INSTR_CACHE_CTRL_INSTR_BUFFER));
+
+   OUT_PKT0(ring, REG_A4XX_SP_VS_LENGTH_REG, 1);
+   OUT_RING(ring, vs->instrlen);
+
+   OUT_PKT0(ring, REG_A4XX_SP_VS_CTRL_REG0, 3);
+   OUT_RING(ring, A4XX_SP_VS_CTRL_REG0_THREADMODE(MULTI) |
+                     A4XX_SP_VS_CTRL_REG0_HALFREGFOOTPRINT(vs->info.max_half_reg + 1) |
+                     A4XX_SP_VS_CTRL_REG0_FULLREGFOOTPRINT(vs->info.max_reg + 1) |
+                     A4XX_SP_VS_CTRL_REG0_INOUTREGOVERLAP(0) |
+                     A4XX_SP_VS_CTRL_REG0_THREADSIZE(TWO_QUADS) |
+                     A4XX_SP_VS_CTRL_REG0_SUPERTHREADMODE |
+                     COND(vs->need_pixlod, A4XX_SP_VS_CTRL_REG0_PIXLODENABLE));
+   OUT_RING(ring, A4XX_SP_VS_CTRL_REG1_CONSTLENGTH(constlen[VS]) |
+                     A4XX_SP_VS_CTRL_REG1_INITIALOUTSTANDING(vs->total_in));
+   OUT_RING(ring, A4XX_SP_VS_PARAM_REG_POSREGID(pos_regid) |
+                     A4XX_SP_VS_PARAM_REG_PSIZEREGID(psize_regid) |
+                     A4XX_SP_VS_PARAM_REG_TOTALVSOUTVAR(fs->varying_in));
+
+   struct ir3_shader_linkage l = { 0 };
+   ir3_link_shaders(&l, vs, fs, false);
+
+   for (unsigned i = 0, j = 0; i < 16 && j < l.cnt; i++) {
+      uint32_t reg = 0;
+      OUT_PKT0(ring, REG_A4XX_SP_VS_OUT_REG(i), 1);
+      reg |= A4XX_SP_VS_OUT_REG_A_REGID(l.var[j].regid);
+      reg |= A4XX_SP_VS_OUT_REG_A_COMPMASK(l.var[j].compmask);
+      j++;
+      reg |= A4XX_SP_VS_OUT_REG_B_REGID(l.var[j].regid);
+      reg |= A4XX_SP_VS_OUT_REG_B_COMPMASK(l.var[j].compmask);
+      j++;
+      OUT_RING(ring, reg);
+   }
+
+   for (unsigned i = 0, j = 0; i < 8 && j < l.cnt; i++) {
+      uint32_t reg = 0;
+      OUT_PKT0(ring, REG_A4XX_SP_VS_VPC_DST_REG(i), 1);
+      reg |= A4XX_SP_VS_VPC_DST_REG_OUTLOC0(l.var[j++].loc + 8);
+      reg |= A4XX_SP_VS_VPC_DST_REG_OUTLOC1(l.var[j++].loc + 8);
+      reg |= A4XX_SP_VS_VPC_DST_REG_OUTLOC2(l.var[j++].loc + 8);
+      reg |= A4XX_SP_VS_VPC_DST_REG_OUTLOC3(l.var[j++].loc + 8);
+      OUT_RING(ring, reg);
+   }
+
+   OUT_PKT0(ring, REG_A4XX_SP_VS_OBJ_OFFSET_REG, 2);
+   OUT_RING(ring, A4XX_SP_VS_OBJ_OFFSET_REG_CONSTOBJECTOFFSET(constoff[VS]) |
+                     A4XX_SP_VS_OBJ_OFFSET_REG_SHADEROBJOFFSET(instroff[VS]));
+   OUT_RELOC(ring, vs->bo, 0, 0, 0);
+
+   OUT_PKT0(ring, REG_A4XX_SP_FS_LENGTH_REG, 1);
+   OUT_RING(ring, fs->instrlen);
+
+   OUT_PKT0(ring, REG_A4XX_SP_FS_CTRL_REG0, 2);
+   OUT_RING(ring, A4XX_SP_FS_CTRL_REG0_THREADMODE(MULTI) |
+                     COND(fs->total_in > 0, A4XX_SP_FS_CTRL_REG0_VARYING) |
+                     A4XX_SP_FS_CTRL_REG0_HALFREGFOOTPRINT(fs->info.max_half_reg + 1) |
+                     A4XX_SP_FS_CTRL_REG0_FULLREGFOOTPRINT(fs->info.max_reg + 1) |
+                     A4XX_SP_FS_CTRL_REG0_INOUTREGOVERLAP(1) |
+                     A4XX_SP_FS_CTRL_REG0_THREADSIZE(fssz) |
+                     A4XX_SP_FS_CTRL_REG0_SUPERTHREADMODE |
+                     COND(fs->need_pixlod, A4XX_SP_FS_CTRL_REG0_PIXLODENABLE));
+   OUT_RING(ring, A4XX_SP_FS_CTRL_REG1_CONSTLENGTH(constlen[FS]) | 0x80000000 |
+                     COND(fs->frag_face, A4XX_SP_FS_CTRL_REG1_FACENESS) |
+                     COND(fs->total_in > 0, A4XX_SP_FS_CTRL_REG1_VARYING) |
+                     COND(fs->fragcoord_compmask != 0,
+                          A4XX_SP_FS_CTRL_REG1_FRAGCOORD));
+
+   OUT_PKT0(ring, REG_A4XX_SP_FS_OBJ_OFFSET_REG, 2);
+   OUT_RING(ring, A4XX_SP_FS_OBJ_OFFSET_REG_CONSTOBJECTOFFSET(constoff[FS]) |
+                     A4XX_SP_FS_OBJ_OFFSET_REG_SHADEROBJOFFSET(instroff[FS]));
+   OUT_RELOC(ring, fs->bo, 0, 0, 0);
+
+   OUT_PKT0(ring, REG_A4XX_SP_HS_OBJ_OFFSET_REG, 1);
+   OUT_RING(ring, A4XX_SP_HS_OBJ_OFFSET_REG_CONSTOBJECTOFFSET(constoff[FS]) |
+                     A4XX_SP_HS_OBJ_OFFSET_REG_SHADEROBJOFFSET(instroff[FS]));
+   OUT_PKT0(ring, REG_A4XX_SP_DS_OBJ_OFFSET_REG, 1);
+   OUT_RING(ring, A4XX_SP_DS_OBJ_OFFSET_REG_CONSTOBJECTOFFSET(constoff[FS]) |
+                     A4XX_SP_DS_OBJ_OFFSET_REG_SHADEROBJOFFSET(instroff[FS]));
+   OUT_PKT0(ring, REG_A4XX_SP_GS_OBJ_OFFSET_REG, 1);
+   OUT_RING(ring, A4XX_SP_GS_OBJ_OFFSET_REG_CONSTOBJECTOFFSET(constoff[FS]) |
+                     A4XX_SP_GS_OBJ_OFFSET_REG_SHADEROBJOFFSET(instroff[FS]));
+
+   OUT_PKT0(ring, REG_A4XX_GRAS_CNTL, 1);
+   OUT_RING(ring, CONDREG(face_regid, A4XX_GRAS_CNTL_IJ_PERSP) |
+                     CONDREG(zwcoord_regid, A4XX_GRAS_CNTL_IJ_PERSP) |
+                     CONDREG(ij_regid[IJ_PERSP_PIXEL], A4XX_GRAS_CNTL_IJ_PERSP) |
+                     CONDREG(ij_regid[IJ_LINEAR_PIXEL], A4XX_GRAS_CNTL_IJ_LINEAR) |
+                     CONDREG(ij_regid[IJ_PERSP_CENTROID], A4XX_GRAS_CNTL_IJ_PERSP));
+
+   OUT_PKT0(ring, REG_A4XX_RB_RENDER_CONTROL2, 1);
+   OUT_RING(ring, A4XX_RB_RENDER_CONTROL2_MSAA_SAMPLES(0) |
+                     CONDREG(ij_regid[IJ_PERSP_PIXEL],
+                             A4XX_RB_RENDER_CONTROL2_IJ_PERSP_PIXEL) |
+                     CONDREG(ij_regid[IJ_PERSP_CENTROID],
+                             A4XX_RB_RENDER_CONTROL2_IJ_PERSP_CENTROID) |
+                     CONDREG(ij_regid[IJ_LINEAR_PIXEL], A4XX_RB_RENDER_CONTROL2_SIZE) |
+                     CONDREG(samp_id_regid, A4XX_RB_RENDER_CONTROL2_SAMPLEID) |
+                     COND(fs->frag_face, A4XX_RB_RENDER_CONTROL2_FACENESS) |
+                     CONDREG(samp_mask_regid, A4XX_RB_RENDER_CONTROL2_SAMPLEMASK) |
+                     COND(fs->fragcoord_compmask != 0,
+                          A4XX_RB_RENDER_CONTROL2_COORD_MASK(fs->fragcoord_compmask)));
+
+   OUT_PKT0(ring, REG_A4XX_RB_FS_OUTPUT_REG, 1);
+   OUT_RING(ring, A4XX_RB_FS_OUTPUT_REG_MRT(nr) |
+                     COND(fs->writes_pos, A4XX_RB_FS_OUTPUT_REG_FRAG_WRITES_Z));
+
+   OUT_PKT0(ring, REG_A4XX_SP_FS_OUTPUT_REG, 1);
+   OUT_RING(ring, A4XX_SP_FS_OUTPUT_REG_MRT(nr) |
+                     COND(fs->writes_pos, A4XX_SP_FS_OUTPUT_REG_DEPTH_ENABLE) |
+                     A4XX_SP_FS_OUTPUT_REG_DEPTH_REGID(posz_regid));
+
+   OUT_PKT0(ring, REG_A4XX_SP_FS_MRT_REG(0), 8);
+   for (unsigned i = 0; i < 8; i++) {
+      enum pipe_format f = i < nr ? mrts[i].format : PIPE_FORMAT_NONE;
+      enum a4xx_color_fmt format = f ? fd4_pipe2color(f) : 0;
+      bool srgb = f && mrts[i].decode_srgb && util_format_is_srgb(f);
+      bool uint = f && util_format_is_pure_uint(f);
+      bool sint = f && util_format_is_pure_sint(f);
+      OUT_RING(ring, A4XX_SP_FS_MRT_REG_REGID(color_regid[i]) |
+                        A4XX_SP_FS_MRT_REG_MRTFORMAT(format) |
+                        COND(srgb, A4XX_SP_FS_MRT_REG_COLOR_SRGB) |
+                        COND(uint, A4XX_SP_FS_MRT_REG_COLOR_UINT) |
+                        COND(sint, A4XX_SP_FS_MRT_REG_COLOR_SINT) |
+                        COND(color_regid[i] & HALF_REG_ID,
+                             A4XX_SP_FS_MRT_REG_HALF_PRECISION));
+   }
+
+   uint32_t vinterp[8] = { 0 }, vpsrepl[8] = { 0 };
+   for (int j = -1; (j = ir3_next_varying(fs, j)) < (int)fs->inputs_count;) {
+      unsigned compmask = fs->inputs[j].compmask;
+      uint32_t loc = fs->inputs[j].inloc;
+
+      if (fs->inputs[j].flat || (fs->inputs[j].rasterflat && flat_shade)) {
+         for (unsigned i = 0; i < 4; i++) {
+            if (compmask & (1 << i)) {
+               vinterp[loc / 16] |= 1 << ((loc % 16) * 2);
+               loc++;
+            }
+         }
+      }
+   }
+
+   OUT_PKT0(ring, REG_A4XX_VPC_ATTR, 2);
+   OUT_RING(ring, A4XX_VPC_ATTR_TOTALATTR(fs->total_in) |
+                     A4XX_VPC_ATTR_THRDASSIGN(1) |
+                     COND(fs->total_in > 0, A4XX_VPC_ATTR_ENABLE) | 0x40000000 |
+                     COND(vs->writes_psize, A4XX_VPC_ATTR_PSIZE));
+   OUT_RING(ring, A4XX_VPC_PACK_NUMFPNONPOSVAR(fs->total_in) |
+                     A4XX_VPC_PACK_NUMNONPOSVSVAR(fs->total_in));
+
+   OUT_PKT0(ring, REG_A4XX_VPC_VARYING_INTERP_MODE(0), 8);
+   for (unsigned i = 0; i < 8; i++)
+      OUT_RING(ring, vinterp[i]);
+   OUT_PKT0(ring, REG_A4XX_VPC_VARYING_PS_REPL_MODE(0), 8);
+   for (unsigned i = 0; i < 8; i++)
+      OUT_RING(ring, vpsrepl[i]);
+
+   if (instrlen[VS])
+      emit_shader_preload(ring, vs, SB4_VS_SHADER);
+   if (instrlen[FS])
+      emit_shader_preload(ring, fs, SB4_FS_SHADER);
+}
+
+/* Draw-time state */
+
+/* Default state for graphics, as fd4_emit_restore() */
+static void
+emit_gfx_restore(struct fd_ringbuffer *ring, struct fd4vk_device *device)
+{
+   OUT_PKT0(ring, REG_A4XX_SP_VS_PVT_MEM_PARAM, 2);
+   OUT_RING(ring, 0x08000001);
+   OUT_RELOC(ring, device->pvt_bo, 0, 0, 0);
+   OUT_PKT0(ring, REG_A4XX_SP_FS_PVT_MEM_PARAM, 2);
+   OUT_RING(ring, 0x08000001);
+   OUT_RELOC(ring, device->pvt_bo, 0x2000, 0, 0);
+
+   /* VSC state, as update_vsc_pipe(); no binning, but it must be valid */
+   OUT_PKT0(ring, REG_A4XX_VSC_SIZE_ADDRESS, 1);
+   OUT_RELOC(ring, device->vsc_bo, 0, 0, 0);
+   OUT_PKT0(ring, REG_A4XX_VSC_PIPE_CONFIG_REG(0), 8);
+   for (unsigned i = 0; i < 8; i++)
+      OUT_RING(ring, 0);
+   OUT_PKT0(ring, REG_A4XX_VSC_PIPE_DATA_ADDRESS_REG(0), 8);
+   for (unsigned i = 0; i < 8; i++)
+      OUT_RELOC(ring, device->vsc_bo, 0x1000 * (i + 1), 0, 0);
+   OUT_PKT0(ring, REG_A4XX_VSC_PIPE_DATA_LENGTH_REG(0), 8);
+   for (unsigned i = 0; i < 8; i++)
+      OUT_RING(ring, 0x1000 - 32);
+
+   OUT_PKT0(ring, REG_A4XX_RB_BLEND_RED, 4);
+   OUT_RING(ring, A4XX_RB_BLEND_RED_UINT(0) | A4XX_RB_BLEND_RED_FLOAT(0.0f));
+   OUT_RING(ring, A4XX_RB_BLEND_GREEN_UINT(0) | A4XX_RB_BLEND_GREEN_FLOAT(0.0f));
+   OUT_RING(ring, A4XX_RB_BLEND_BLUE_UINT(0) | A4XX_RB_BLEND_BLUE_FLOAT(0.0f));
+   OUT_RING(ring, A4XX_RB_BLEND_ALPHA_UINT(0x7fff) | A4XX_RB_BLEND_ALPHA_FLOAT(1.0f));
+
+   static const uint32_t zero_regs[] = {
+      REG_A4XX_UNKNOWN_2152, REG_A4XX_UNKNOWN_2153, REG_A4XX_UNKNOWN_2154,
+      REG_A4XX_UNKNOWN_2155, REG_A4XX_UNKNOWN_2156, REG_A4XX_UNKNOWN_2157,
+      REG_A4XX_PC_GS_PARAM, REG_A4XX_PC_HS_PARAM, REG_A4XX_UNKNOWN_22D7,
+   };
+   for (unsigned i = 0; i < ARRAY_SIZE(zero_regs); i++) {
+      OUT_PKT0(ring, zero_regs[i], 1);
+      OUT_RING(ring, 0);
+   }
+   OUT_PKT0(ring, REG_A4XX_UNKNOWN_21C3, 1);
+   OUT_RING(ring, 0x0000001d);
+   OUT_PKT0(ring, REG_A4XX_UNKNOWN_21E6, 1);
+   OUT_RING(ring, 0x00000001);
+
+   OUT_PKT0(ring, REG_A4XX_GRAS_SC_CONTROL, 1);
+   OUT_RING(ring, A4XX_GRAS_SC_CONTROL_RENDER_MODE(RB_RENDERING_PASS) |
+                     A4XX_GRAS_SC_CONTROL_MSAA_DISABLE |
+                     A4XX_GRAS_SC_CONTROL_MSAA_SAMPLES(MSAA_ONE) |
+                     A4XX_GRAS_SC_CONTROL_RASTER_MODE(0));
+   OUT_PKT0(ring, REG_A4XX_RB_MSAA_CONTROL, 1);
+   OUT_RING(ring, A4XX_RB_MSAA_CONTROL_DISABLE |
+                     A4XX_RB_MSAA_CONTROL_SAMPLES(MSAA_ONE));
+   OUT_PKT0(ring, REG_A4XX_GRAS_CL_GB_CLIP_ADJ, 1);
+   OUT_RING(ring, 0);
+   OUT_PKT0(ring, REG_A4XX_RB_ALPHA_CONTROL, 1);
+   OUT_RING(ring, A4XX_RB_ALPHA_CONTROL_ALPHA_TEST_FUNC(FUNC_ALWAYS));
+   OUT_PKT0(ring, REG_A4XX_RB_FS_OUTPUT, 1);
+   OUT_RING(ring, A4XX_RB_FS_OUTPUT_SAMPLE_MASK(0xffff));
+   OUT_PKT0(ring, REG_A4XX_GRAS_ALPHA_CONTROL, 1);
+   OUT_RING(ring, 0);
+}
+
+static enum adreno_rb_blend_factor
+blend_factor(VkBlendFactor f)
+{
+   switch (f) {
+   case VK_BLEND_FACTOR_ZERO: return FACTOR_ZERO;
+   case VK_BLEND_FACTOR_ONE: return FACTOR_ONE;
+   case VK_BLEND_FACTOR_SRC_COLOR: return FACTOR_SRC_COLOR;
+   case VK_BLEND_FACTOR_ONE_MINUS_SRC_COLOR: return FACTOR_ONE_MINUS_SRC_COLOR;
+   case VK_BLEND_FACTOR_DST_COLOR: return FACTOR_DST_COLOR;
+   case VK_BLEND_FACTOR_ONE_MINUS_DST_COLOR: return FACTOR_ONE_MINUS_DST_COLOR;
+   case VK_BLEND_FACTOR_SRC_ALPHA: return FACTOR_SRC_ALPHA;
+   case VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA: return FACTOR_ONE_MINUS_SRC_ALPHA;
+   case VK_BLEND_FACTOR_DST_ALPHA: return FACTOR_DST_ALPHA;
+   case VK_BLEND_FACTOR_ONE_MINUS_DST_ALPHA: return FACTOR_ONE_MINUS_DST_ALPHA;
+   case VK_BLEND_FACTOR_CONSTANT_COLOR: return FACTOR_CONSTANT_COLOR;
+   case VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR: return FACTOR_ONE_MINUS_CONSTANT_COLOR;
+   case VK_BLEND_FACTOR_CONSTANT_ALPHA: return FACTOR_CONSTANT_ALPHA;
+   case VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA: return FACTOR_ONE_MINUS_CONSTANT_ALPHA;
+   case VK_BLEND_FACTOR_SRC_ALPHA_SATURATE: return FACTOR_SRC_ALPHA_SATURATE;
+   case VK_BLEND_FACTOR_SRC1_COLOR: return FACTOR_SRC1_COLOR;
+   case VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR: return FACTOR_ONE_MINUS_SRC1_COLOR;
+   case VK_BLEND_FACTOR_SRC1_ALPHA: return FACTOR_SRC1_ALPHA;
+   case VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA: return FACTOR_ONE_MINUS_SRC1_ALPHA;
+   default: return FACTOR_ONE;
+   }
+}
+
+static enum a3xx_rb_blend_opcode
+blend_op(VkBlendOp op)
+{
+   switch (op) {
+   case VK_BLEND_OP_SUBTRACT: return BLEND_SRC_MINUS_DST;
+   case VK_BLEND_OP_REVERSE_SUBTRACT: return BLEND_DST_MINUS_SRC;
+   case VK_BLEND_OP_MIN: return BLEND_MIN_DST_SRC;
+   case VK_BLEND_OP_MAX: return BLEND_MAX_DST_SRC;
+   default: return BLEND_DST_PLUS_SRC;
+   }
+}
+
+static enum a3xx_rop_code
+rop_code(VkLogicOp op)
+{
+   static const uint8_t map[] = {
+      [VK_LOGIC_OP_CLEAR] = ROP_CLEAR, [VK_LOGIC_OP_AND] = ROP_AND,
+      [VK_LOGIC_OP_AND_REVERSE] = ROP_AND_REVERSE, [VK_LOGIC_OP_COPY] = ROP_COPY,
+      [VK_LOGIC_OP_AND_INVERTED] = ROP_AND_INVERTED, [VK_LOGIC_OP_NO_OP] = ROP_NOOP,
+      [VK_LOGIC_OP_XOR] = ROP_XOR, [VK_LOGIC_OP_OR] = ROP_OR,
+      [VK_LOGIC_OP_NOR] = ROP_NOR, [VK_LOGIC_OP_EQUIVALENT] = ROP_EQUIV,
+      [VK_LOGIC_OP_INVERT] = ROP_INVERT, [VK_LOGIC_OP_OR_REVERSE] = ROP_OR_REVERSE,
+      [VK_LOGIC_OP_COPY_INVERTED] = ROP_COPY_INVERTED,
+      [VK_LOGIC_OP_OR_INVERTED] = ROP_OR_INVERTED, [VK_LOGIC_OP_NAND] = ROP_NAND,
+      [VK_LOGIC_OP_SET] = ROP_SET,
+   };
+   return op < ARRAY_SIZE(map) ? map[op] : ROP_COPY;
+}
+
+static enum pc_di_primtype
+prim_type(VkPrimitiveTopology t)
+{
+   switch (t) {
+   case VK_PRIMITIVE_TOPOLOGY_POINT_LIST: return DI_PT_POINTLIST;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST: return DI_PT_LINELIST;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP: return DI_PT_LINESTRIP;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST: return DI_PT_TRILIST;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP: return DI_PT_TRISTRIP;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_FAN: return DI_PT_TRIFAN;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_LIST_WITH_ADJACENCY: return DI_PT_LINE_ADJ;
+   case VK_PRIMITIVE_TOPOLOGY_LINE_STRIP_WITH_ADJACENCY: return DI_PT_LINESTRIP_ADJ;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST_WITH_ADJACENCY: return DI_PT_TRI_ADJ;
+   case VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP_WITH_ADJACENCY: return DI_PT_TRISTRIP_ADJ;
+   default: return DI_PT_TRILIST;
+   }
+}
+
+static enum adreno_pa_su_sc_draw
+poly_mode(VkPolygonMode m)
+{
+   switch (m) {
+   case VK_POLYGON_MODE_LINE: return PC_DRAW_LINES;
+   case VK_POLYGON_MODE_POINT: return PC_DRAW_POINTS;
+   default: return PC_DRAW_TRIANGLES;
+   }
+}
+
+/* Vertex fetch, as fd4_emit_vertex_bufs() */
+static void
+emit_vertex_bufs(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
+                 const struct ir3_shader_variant *vp)
+{
+   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   const struct vk_vertex_input_state *vi = dyn->vi;
+   unsigned vertex_regid = regid(63, 0), instance_regid = regid(63, 0);
+   unsigned vtxcnt_regid = regid(63, 0);
+   int32_t last = -1;
+   uint32_t total_in = 0, j = 0;
+
+   for (unsigned i = 0; i < vp->inputs_count; i++) {
+      if (!vp->inputs[i].compmask)
+         continue;
+      if (vp->inputs[i].sysval) {
+         switch (vp->inputs[i].slot) {
+         case SYSTEM_VALUE_VERTEX_ID_ZERO_BASE:
+            vertex_regid = vp->inputs[i].regid;
+            break;
+         case SYSTEM_VALUE_INSTANCE_ID:
+            instance_regid = vp->inputs[i].regid;
+            break;
+         case SYSTEM_VALUE_VERTEX_CNT:
+            vtxcnt_regid = vp->inputs[i].regid;
+            break;
+         default:
+            break;
+         }
+      } else {
+         last = i;
+      }
+   }
+
+   bool sysvals = vertex_regid != regid(63, 0) ||
+                  instance_regid != regid(63, 0) ||
+                  vtxcnt_regid != regid(63, 0);
+
+   for (int i = 0; i <= last; i++) {
+      if (!vp->inputs[i].compmask || vp->inputs[i].sysval)
+         continue;
+
+      unsigned loc = vp->inputs[i].slot - VERT_ATTRIB_GENERIC0;
+      bool switchnext = i != last || sysvals;
+      const struct vk_vertex_attribute_state *a =
+         vi && (vi->attributes_valid & BITFIELD_BIT(loc)) ? &vi->attributes[loc]
+                                                          : NULL;
+      enum pipe_format pfmt =
+         a ? vk_format_to_pipe_format(a->format) : PIPE_FORMAT_R32G32B32A32_FLOAT;
+      enum a4xx_vtx_fmt fmt = fd4_pipe2vtx(pfmt);
+      uint32_t fs = util_format_get_blocksize(pfmt);
+      bool isint = util_format_is_pure_integer(pfmt);
+      uint32_t binding = a ? a->binding : 0;
+      struct fd_bo *bo = a ? cmd->gfx_state.vb[binding].bo : NULL;
+      uint32_t stride = a ? dyn->vi_binding_strides[binding] : 0;
+      bool instanced = a && vi->bindings[binding].input_rate ==
+                               VK_VERTEX_INPUT_RATE_INSTANCE;
+      uint32_t divisor = instanced ? MAX2(vi->bindings[binding].divisor, 1) : 1;
+      uint64_t off = a ? cmd->gfx_state.vb[binding].offset + a->offset : 0;
+      uint64_t size = 0;
+
+      if (bo && cmd->gfx_state.vb[binding].size > a->offset)
+         size = cmd->gfx_state.vb[binding].size - a->offset;
+      if (!bo) {
+         /* Unbound: fetch zeros from the shader bo */
+         bo = vp->bo;
+         off = 0;
+         stride = 0;
+         size = fs;
+      }
+
+      OUT_PKT0(ring, REG_A4XX_VFD_FETCH(j), 4);
+      OUT_RING(ring, A4XX_VFD_FETCH_INSTR_0_FETCHSIZE(fs - 1) |
+                        A4XX_VFD_FETCH_INSTR_0_BUFSTRIDE(stride) |
+                        COND(instanced, A4XX_VFD_FETCH_INSTR_0_INSTANCED) |
+                        COND(switchnext, A4XX_VFD_FETCH_INSTR_0_SWITCHNEXT));
+      OUT_RELOC(ring, bo, off, 0, 0);
+      OUT_RING(ring, A4XX_VFD_FETCH_INSTR_2_SIZE(MIN2(size, 0xffffffff)));
+      OUT_RING(ring, A4XX_VFD_FETCH_INSTR_3_STEPRATE(divisor));
+
+      OUT_PKT0(ring, REG_A4XX_VFD_DECODE_INSTR(j), 1);
+      OUT_RING(ring, A4XX_VFD_DECODE_INSTR_CONSTFILL |
+                        A4XX_VFD_DECODE_INSTR_WRITEMASK(vp->inputs[i].compmask) |
+                        A4XX_VFD_DECODE_INSTR_FORMAT(fmt) |
+                        A4XX_VFD_DECODE_INSTR_SWAP(fd4_pipe2swap(pfmt)) |
+                        A4XX_VFD_DECODE_INSTR_REGID(vp->inputs[i].regid) |
+                        A4XX_VFD_DECODE_INSTR_SHIFTCNT(fs) |
+                        A4XX_VFD_DECODE_INSTR_LASTCOMPVALID |
+                        COND(isint, A4XX_VFD_DECODE_INSTR_INT) |
+                        COND(switchnext, A4XX_VFD_DECODE_INSTR_SWITCHNEXT));
+
+      total_in += util_bitcount(vp->inputs[i].compmask);
+      j++;
+   }
+
+   if (last < 0) {
+      /* hw doesn't like zero vbos: point at something valid, and land the
+       * fetched value in a register no input (e.g. the vertex ID) uses */
+      unsigned dummy = regid(vp->info.max_reg, 3);
+      if (dummy == vertex_regid || dummy == instance_regid ||
+          dummy == vtxcnt_regid)
+         dummy = regid(vp->info.max_reg, 2);
+      OUT_PKT0(ring, REG_A4XX_VFD_FETCH(0), 4);
+      OUT_RING(ring, A4XX_VFD_FETCH_INSTR_0_FETCHSIZE(0) |
+                        A4XX_VFD_FETCH_INSTR_0_BUFSTRIDE(0) |
+                        COND(sysvals, A4XX_VFD_FETCH_INSTR_0_SWITCHNEXT));
+      OUT_RELOC(ring, vp->bo, 0, 0, 0);
+      OUT_RING(ring, A4XX_VFD_FETCH_INSTR_2_SIZE(1));
+      OUT_RING(ring, A4XX_VFD_FETCH_INSTR_3_STEPRATE(1));
+
+      OUT_PKT0(ring, REG_A4XX_VFD_DECODE_INSTR(0), 1);
+      OUT_RING(ring, A4XX_VFD_DECODE_INSTR_CONSTFILL |
+                        A4XX_VFD_DECODE_INSTR_WRITEMASK(0x1) |
+                        A4XX_VFD_DECODE_INSTR_FORMAT(VFMT4_8_UNORM) |
+                        A4XX_VFD_DECODE_INSTR_SWAP(XYZW) |
+                        A4XX_VFD_DECODE_INSTR_REGID(dummy) |
+                        A4XX_VFD_DECODE_INSTR_SHIFTCNT(1) |
+                        A4XX_VFD_DECODE_INSTR_LASTCOMPVALID |
+                        COND(sysvals, A4XX_VFD_DECODE_INSTR_SWITCHNEXT));
+      total_in = 1;
+      j = 1;
+   }
+
+   OUT_PKT0(ring, REG_A4XX_VFD_CONTROL_0, 5);
+   OUT_RING(ring, A4XX_VFD_CONTROL_0_TOTALATTRTOVS(total_in) | 0xa0000 |
+                     A4XX_VFD_CONTROL_0_STRMDECINSTRCNT(j) |
+                     A4XX_VFD_CONTROL_0_STRMFETCHINSTRCNT(j));
+   OUT_RING(ring, A4XX_VFD_CONTROL_1_MAXSTORAGE(129) |
+                     A4XX_VFD_CONTROL_1_REGID4VTX(vertex_regid) |
+                     A4XX_VFD_CONTROL_1_REGID4INST(instance_regid));
+   OUT_RING(ring, 0x00000000);
+   OUT_RING(ring, A4XX_VFD_CONTROL_3_REGID_VTXCNT(vtxcnt_regid));
+   OUT_RING(ring, 0x00000000);
+
+   /* cache invalidate, otherwise vertex fetch could see stale contents */
+   OUT_PKT0(ring, REG_A4XX_UCHE_INVALIDATE0, 2);
+   OUT_RING(ring, 0x00000000);
+   OUT_RING(ring, 0x00000012);
+}
+
+static uint32_t
+depth_bits(enum pipe_format f)
+{
+   return f == PIPE_FORMAT_NONE ? 24
+             : util_format_get_component_bits(f, UTIL_FORMAT_COLORSPACE_ZS, 0);
+}
+
+static void
+emit_vs_driver_params(struct fd_ringbuffer *ring,
+                      const struct ir3_shader_variant *v, uint32_t vtxid_base,
+                      uint32_t instid_base, bool indexed)
+{
+   if (!v->need_driver_params)
+      return;
+
+   const struct ir3_const_state *cs = ir3_const_state(v);
+   if (!ir3_const_can_upload(&cs->allocs, IR3_CONST_ALLOC_DRIVER_PARAMS,
+                             v->constlen))
+      return;
+
+   uint32_t offset = cs->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4;
+   struct ir3_driver_params_vs p = {
+      .vtxid_base = vtxid_base,
+      .instid_base = instid_base,
+      .is_indexed_draw = indexed ? ~0u : 0,
+   };
+   uint32_t size = MIN2(cs->num_driver_params, (v->constlen - offset) * 4);
+   size = MIN2(align(size, 4), sizeof(p) / 4);
+   if (size)
+      emit_const_direct(ring, SB4_VS_SHADER, offset, size, (uint32_t *)&p);
+}
+
+/* All state of a draw, as fd4_emit_state() with everything dirty */
+static void
+emit_draw_state(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
+                struct fd4vk_pipeline *pipeline,
+                const struct ir3_shader_variant *vp,
+                const struct ir3_shader_variant *fp, bool indexed,
+                uint32_t vtxid_base, uint32_t instid_base)
+{
+   const struct vk_dynamic_graphics_state *dyn = &cmd->vk.dynamic_graphics_state;
+   struct fd4vk_gfx_state *g = &cmd->gfx_state;
+   struct fd4vk_mrt mrts[FD4VK_MAX_RTS] = { 0 };
+   uint32_t nr = g->color_count;
+
+   for (unsigned i = 0; i < nr; i++) {
+      mrts[i].format = g->color[i].view ? g->color[i].format : PIPE_FORMAT_NONE;
+      mrts[i].decode_srgb = true;
+   }
+   if (g->has_depth || g->has_stencil)
+      nr = MAX2(nr, 1);
+
+   emit_program(ring, vp, fp, nr, mrts, false);
+   emit_vertex_bufs(cmd, ring, vp);
+
+   OUT_PKT0(ring, REG_A4XX_RB_RENDER_COMPONENTS, 1);
+   uint32_t comps = 0;
+   for (unsigned i = 0; i < g->color_count; i++)
+      if (g->color[i].view)
+         comps |= 0xf << (4 * i);
+   OUT_RING(ring, comps);
+
+   /* Depth and stencil */
+   bool z_test = g->has_depth && dyn->ds.depth.test_enable;
+   bool z_write = z_test && dyn->ds.depth.write_enable;
+   bool s_test = g->has_stencil && dyn->ds.stencil.test_enable;
+   bool fragz = fp->no_earlyz || fp->has_kill || fp->writes_pos;
+   bool latez = !fp->fs.early_fragment_tests && fragz;
+   bool clamp = dyn->rs.depth_clamp_enable;
+
+   OUT_PKT0(ring, REG_A4XX_RB_ALPHA_CONTROL, 1);
+   OUT_RING(ring, A4XX_RB_ALPHA_CONTROL_ALPHA_TEST_FUNC(FUNC_ALWAYS));
+
+   uint32_t stencil_control = 0, stencil_control2 = 0;
+   uint32_t refmask = 0, refmask_bf = 0;
+   if (s_test) {
+      const struct vk_stencil_test_face_state *f = &dyn->ds.stencil.front;
+      const struct vk_stencil_test_face_state *b = &dyn->ds.stencil.back;
+      stencil_control =
+         A4XX_RB_STENCIL_CONTROL_STENCIL_READ |
+         A4XX_RB_STENCIL_CONTROL_STENCIL_ENABLE |
+         A4XX_RB_STENCIL_CONTROL_FUNC(f->op.compare) |
+         A4XX_RB_STENCIL_CONTROL_FAIL(f->op.fail) |
+         A4XX_RB_STENCIL_CONTROL_ZPASS(f->op.pass) |
+         A4XX_RB_STENCIL_CONTROL_ZFAIL(f->op.depth_fail) |
+         A4XX_RB_STENCIL_CONTROL_STENCIL_ENABLE_BF |
+         A4XX_RB_STENCIL_CONTROL_FUNC_BF(b->op.compare) |
+         A4XX_RB_STENCIL_CONTROL_FAIL_BF(b->op.fail) |
+         A4XX_RB_STENCIL_CONTROL_ZPASS_BF(b->op.pass) |
+         A4XX_RB_STENCIL_CONTROL_ZFAIL_BF(b->op.depth_fail);
+      stencil_control2 = A4XX_RB_STENCIL_CONTROL2_STENCIL_BUFFER;
+      refmask = 0xff000000 |
+                A4XX_RB_STENCILREFMASK_STENCILWRITEMASK(f->write_mask) |
+                A4XX_RB_STENCILREFMASK_STENCILMASK(f->compare_mask) |
+                A4XX_RB_STENCILREFMASK_STENCILREF(f->reference);
+      refmask_bf = 0xff000000 |
+                   A4XX_RB_STENCILREFMASK_BF_STENCILWRITEMASK(b->write_mask) |
+                   A4XX_RB_STENCILREFMASK_BF_STENCILMASK(b->compare_mask) |
+                   A4XX_RB_STENCILREFMASK_BF_STENCILREF(b->reference);
+   }
+   OUT_PKT0(ring, REG_A4XX_RB_STENCIL_CONTROL, 2);
+   OUT_RING(ring, stencil_control);
+   OUT_RING(ring, stencil_control2);
+   OUT_PKT0(ring, REG_A4XX_RB_STENCILREFMASK, 2);
+   OUT_RING(ring, refmask);
+   OUT_RING(ring, refmask_bf);
+
+   OUT_PKT0(ring, REG_A4XX_RB_DEPTH_CONTROL, 1);
+   OUT_RING(ring, A4XX_RB_DEPTH_CONTROL_ZFUNC(z_test ? dyn->ds.depth.compare_op
+                                                     : FUNC_ALWAYS) |
+                     COND(z_test, A4XX_RB_DEPTH_CONTROL_Z_TEST_ENABLE |
+                                     A4XX_RB_DEPTH_CONTROL_Z_READ_ENABLE) |
+                     COND(z_write, A4XX_RB_DEPTH_CONTROL_Z_WRITE_ENABLE) |
+                     COND(clamp, A4XX_RB_DEPTH_CONTROL_Z_CLAMP_ENABLE) |
+                     COND(latez, A4XX_RB_DEPTH_CONTROL_EARLY_Z_DISABLE) |
+                     COND(fragz && fp->fragcoord_compmask != 0,
+                          A4XX_RB_DEPTH_CONTROL_FORCE_FRAGZ_TO_FS));
+   OUT_PKT0(ring, REG_A4XX_GRAS_ALPHA_CONTROL, 1);
+   OUT_RING(ring, COND(latez, A4XX_GRAS_ALPHA_CONTROL_ALPHA_TEST_ENABLE) |
+                     COND(fragz && fp->fragcoord_compmask != 0,
+                          A4XX_GRAS_ALPHA_CONTROL_FORCE_FRAGZ_TO_FS));
+
+   /* Rasterizer */
+   uint32_t su = A4XX_GRAS_SU_MODE_CONTROL_LINEHALFWIDTH(dyn->rs.line.width / 2.0f) |
+                 A4XX_GRAS_SU_MODE_CONTROL_RENDERING_PASS;
+   if (dyn->rs.cull_mode & VK_CULL_MODE_FRONT_BIT)
+      su |= A4XX_GRAS_SU_MODE_CONTROL_CULL_FRONT;
+   if (dyn->rs.cull_mode & VK_CULL_MODE_BACK_BIT)
+      su |= A4XX_GRAS_SU_MODE_CONTROL_CULL_BACK;
+   if (dyn->rs.front_face == VK_FRONT_FACE_CLOCKWISE)
+      su |= A4XX_GRAS_SU_MODE_CONTROL_FRONT_CW;
+   if (dyn->rs.depth_bias.enable)
+      su |= A4XX_GRAS_SU_MODE_CONTROL_POLY_OFFSET;
+   OUT_PKT0(ring, REG_A4XX_GRAS_SU_MODE_CONTROL, 1);
+   OUT_RING(ring, su);
+
+   OUT_PKT0(ring, REG_A4XX_GRAS_SU_POINT_MINMAX, 2);
+   OUT_RING(ring, A4XX_GRAS_SU_POINT_MINMAX_MIN(1.0f) |
+                     A4XX_GRAS_SU_POINT_MINMAX_MAX(4092.0f));
+   OUT_RING(ring, A4XX_GRAS_SU_POINT_SIZE(1.0f));
+
+   OUT_PKT0(ring, REG_A4XX_GRAS_SU_POLY_OFFSET_SCALE, 3);
+   OUT_RING(ring, A4XX_GRAS_SU_POLY_OFFSET_SCALE(dyn->rs.depth_bias.slope_factor));
+   OUT_RING(ring, A4XX_GRAS_SU_POLY_OFFSET_OFFSET(dyn->rs.depth_bias.constant_factor * 2.0f));
+   OUT_RING(ring, A4XX_GRAS_SU_POLY_OFFSET_CLAMP(dyn->rs.depth_bias.clamp));
+
+   bool depth_clip = vk_rasterization_state_depth_clip_enable(&dyn->rs);
+   OUT_PKT0(ring, REG_A4XX_GRAS_CL_CLIP_CNTL, 1);
+   OUT_RING(ring, 0x80000 |
+                     COND(!depth_clip, A4XX_GRAS_CL_CLIP_CNTL_ZNEAR_CLIP_DISABLE |
+                                          A4XX_GRAS_CL_CLIP_CNTL_ZFAR_CLIP_DISABLE) |
+                     COND(!dyn->vp.depth_clip_negative_one_to_one,
+                          A4XX_GRAS_CL_CLIP_CNTL_ZERO_GB_SCALE_Z));
+
+   uint32_t vtx_cntl =
+      COND(dyn->rs.provoking_vertex == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT,
+           A4XX_PC_PRIM_VTX_CNTL_PROVOKING_VTX_LAST) |
+      COND(indexed && dyn->ia.primitive_restart_enable,
+           A4XX_PC_PRIM_VTX_CNTL_PRIMITIVE_RESTART) |
+      COND(vp->writes_psize, A4XX_PC_PRIM_VTX_CNTL_PSIZE);
+   if (fp->total_in > 0) {
+      uint32_t varout = align(fp->total_in, 16) / 16;
+      if (varout > 1)
+         varout = align(varout, 2);
+      vtx_cntl |= A4XX_PC_PRIM_VTX_CNTL_VAROUT(varout);
+   }
+   uint32_t vtx_cntl2 =
+      A4XX_PC_PRIM_VTX_CNTL2_POLYMODE_FRONT_PTYPE(poly_mode(dyn->rs.polygon_mode)) |
+      A4XX_PC_PRIM_VTX_CNTL2_POLYMODE_BACK_PTYPE(poly_mode(dyn->rs.polygon_mode)) |
+      COND(dyn->rs.polygon_mode != VK_POLYGON_MODE_FILL,
+           A4XX_PC_PRIM_VTX_CNTL2_POLYMODE_ENABLE);
+   OUT_PKT0(ring, REG_A4XX_PC_PRIM_VTX_CNTL, 2);
+   OUT_RING(ring, vtx_cntl);
+   OUT_RING(ring, vtx_cntl2);
+
+   /* Scissor, inside the render area */
+   const VkRect2D *sc = &dyn->vp.scissors[0];
+   int32_t minx = MAX2(sc->offset.x, g->area.offset.x);
+   int32_t miny = MAX2(sc->offset.y, g->area.offset.y);
+   int32_t maxx = MIN2((int64_t)sc->offset.x + sc->extent.width,
+                       (int64_t)g->area.offset.x + g->area.extent.width);
+   int32_t maxy = MIN2((int64_t)sc->offset.y + sc->extent.height,
+                       (int64_t)g->area.offset.y + g->area.extent.height);
+   if (dyn->vp.scissor_count == 0) {
+      minx = g->area.offset.x;
+      miny = g->area.offset.y;
+      maxx = minx + g->area.extent.width;
+      maxy = miny + g->area.extent.height;
+   }
+   if (maxx <= minx || maxy <= miny) {
+      minx = miny = 1;
+      maxx = maxy = 1; /* BR is inclusive: empty */
+   }
+   OUT_PKT0(ring, REG_A4XX_GRAS_SC_WINDOW_SCISSOR_BR, 2);
+   OUT_RING(ring, A4XX_GRAS_SC_WINDOW_SCISSOR_BR_X(maxx - 1) |
+                     A4XX_GRAS_SC_WINDOW_SCISSOR_BR_Y(maxy - 1));
+   OUT_RING(ring, A4XX_GRAS_SC_WINDOW_SCISSOR_TL_X(minx) |
+                     A4XX_GRAS_SC_WINDOW_SCISSOR_TL_Y(miny));
+
+   /* Viewport */
+   const VkViewport *vpt = &dyn->vp.viewports[0];
+   bool halfz = !dyn->vp.depth_clip_negative_one_to_one;
+   float zscale = halfz ? vpt->maxDepth - vpt->minDepth
+                        : (vpt->maxDepth - vpt->minDepth) / 2.0f;
+   float zoff = halfz ? vpt->minDepth : (vpt->maxDepth + vpt->minDepth) / 2.0f;
+   OUT_PKT3(ring, CP_WAIT_FOR_IDLE, 1);
+   OUT_RING(ring, 0);
+   OUT_PKT0(ring, REG_A4XX_GRAS_CL_VPORT_XOFFSET_0, 6);
+   OUT_RING(ring, A4XX_GRAS_CL_VPORT_XOFFSET_0(vpt->x + vpt->width / 2.0f));
+   OUT_RING(ring, A4XX_GRAS_CL_VPORT_XSCALE_0(vpt->width / 2.0f));
+   OUT_RING(ring, A4XX_GRAS_CL_VPORT_YOFFSET_0(vpt->y + vpt->height / 2.0f));
+   OUT_RING(ring, A4XX_GRAS_CL_VPORT_YSCALE_0(vpt->height / 2.0f));
+   OUT_RING(ring, A4XX_GRAS_CL_VPORT_ZOFFSET_0(zoff));
+   OUT_RING(ring, A4XX_GRAS_CL_VPORT_ZSCALE_0(zscale));
+
+   float zmin = MIN2(vpt->minDepth, vpt->maxDepth);
+   float zmax = MAX2(vpt->minDepth, vpt->maxDepth);
+   uint32_t bits = depth_bits(g->has_depth ? g->zs.format : PIPE_FORMAT_NONE);
+   OUT_PKT0(ring, REG_A4XX_RB_VPORT_Z_CLAMP(0), 2);
+   if (bits == 16) {
+      OUT_RING(ring, (uint32_t)(zmin * 0xffff));
+      OUT_RING(ring, (uint32_t)(zmax * 0xffff));
+   } else {
+      OUT_RING(ring, (uint32_t)(zmin * 0xffffff));
+      OUT_RING(ring, (uint32_t)(zmax * 0xffffff));
+   }
+
+   /* Blend */
+   uint32_t mrt_blend = 0;
+   for (unsigned i = 0; i < FD4VK_MAX_RTS; i++) {
+      const struct vk_color_blend_attachment_state *att = &dyn->cb.attachments[i];
+      enum pipe_format format = i < g->color_count && g->color[i].view
+                                   ? g->color[i].format : PIPE_FORMAT_NONE;
+      bool is_int = format && util_format_is_pure_integer(format);
+      bool has_alpha = format && util_format_has_alpha(format);
+      bool enabled = i < dyn->cb.attachment_count &&
+                     (dyn->cb.color_write_enables & BITFIELD_BIT(i));
+      uint32_t mask = enabled ? att->write_mask : 0;
+      bool logic = dyn->cb.logic_op_enable && !util_format_is_float(format);
+      uint32_t control =
+         A4XX_RB_MRT_CONTROL_ROP_CODE(logic ? rop_code(dyn->cb.logic_op) : ROP_COPY) |
+         COND(logic, A4XX_RB_MRT_CONTROL_ROP_ENABLE) |
+         A4XX_RB_MRT_CONTROL_COMPONENT_ENABLE(mask);
+
+      if (enabled && att->blend_enable && !is_int && !logic) {
+         control |= A4XX_RB_MRT_CONTROL_READ_DEST_ENABLE |
+                    A4XX_RB_MRT_CONTROL_BLEND | A4XX_RB_MRT_CONTROL_BLEND2;
+         mrt_blend |= 1 << i;
+      }
+      if (logic) {
+         control |= A4XX_RB_MRT_CONTROL_READ_DEST_ENABLE;
+         mrt_blend |= 1 << i;
+      }
+      if (is_int) {
+         control &= A4XX_RB_MRT_CONTROL_COMPONENT_ENABLE__MASK;
+         control |= A4XX_RB_MRT_CONTROL_ROP_CODE(ROP_COPY);
+      }
+      if (!has_alpha)
+         control &= ~A4XX_RB_MRT_CONTROL_BLEND2;
+
+      OUT_PKT0(ring, REG_A4XX_RB_MRT_CONTROL(i), 1);
+      OUT_RING(ring, control);
+      OUT_PKT0(ring, REG_A4XX_RB_MRT_BLEND_CONTROL(i), 1);
+      OUT_RING(ring,
+               A4XX_RB_MRT_BLEND_CONTROL_RGB_SRC_FACTOR(blend_factor(att->src_color_blend_factor)) |
+                  A4XX_RB_MRT_BLEND_CONTROL_RGB_BLEND_OPCODE(blend_op(att->color_blend_op)) |
+                  A4XX_RB_MRT_BLEND_CONTROL_RGB_DEST_FACTOR(blend_factor(att->dst_color_blend_factor)) |
+                  A4XX_RB_MRT_BLEND_CONTROL_ALPHA_SRC_FACTOR(blend_factor(att->src_alpha_blend_factor)) |
+                  A4XX_RB_MRT_BLEND_CONTROL_ALPHA_BLEND_OPCODE(blend_op(att->alpha_blend_op)) |
+                  A4XX_RB_MRT_BLEND_CONTROL_ALPHA_DEST_FACTOR(blend_factor(att->dst_alpha_blend_factor)));
+   }
+   OUT_PKT0(ring, REG_A4XX_RB_FS_OUTPUT, 1);
+   OUT_RING(ring, A4XX_RB_FS_OUTPUT_ENABLE_BLEND(mrt_blend) |
+                     A4XX_RB_FS_OUTPUT_INDEPENDENT_BLEND |
+                     A4XX_RB_FS_OUTPUT_SAMPLE_MASK(0xffff));
+
+   const float *bc = dyn->cb.blend_constants;
+   OUT_PKT0(ring, REG_A4XX_RB_BLEND_RED, 8);
+   OUT_RING(ring, A4XX_RB_BLEND_RED_FLOAT(bc[0]) |
+                     A4XX_RB_BLEND_RED_UINT(CLAMP(bc[0], 0.f, 1.f) * 0xff) |
+                     A4XX_RB_BLEND_RED_SINT(CLAMP(bc[0], -1.f, 1.f) * 0x7f));
+   OUT_RING(ring, A4XX_RB_BLEND_RED_F32(bc[0]));
+   OUT_RING(ring, A4XX_RB_BLEND_GREEN_FLOAT(bc[1]) |
+                     A4XX_RB_BLEND_GREEN_UINT(CLAMP(bc[1], 0.f, 1.f) * 0xff) |
+                     A4XX_RB_BLEND_GREEN_SINT(CLAMP(bc[1], -1.f, 1.f) * 0x7f));
+   OUT_RING(ring, A4XX_RB_BLEND_GREEN_F32(bc[1]));
+   OUT_RING(ring, A4XX_RB_BLEND_BLUE_FLOAT(bc[2]) |
+                     A4XX_RB_BLEND_BLUE_UINT(CLAMP(bc[2], 0.f, 1.f) * 0xff) |
+                     A4XX_RB_BLEND_BLUE_SINT(CLAMP(bc[2], -1.f, 1.f) * 0x7f));
+   OUT_RING(ring, A4XX_RB_BLEND_BLUE_F32(bc[2]));
+   OUT_RING(ring, A4XX_RB_BLEND_ALPHA_FLOAT(bc[3]) |
+                     A4XX_RB_BLEND_ALPHA_UINT(CLAMP(bc[3], 0.f, 1.f) * 0xff) |
+                     A4XX_RB_BLEND_ALPHA_SINT(CLAMP(bc[3], -1.f, 1.f) * 0x7f));
+   OUT_RING(ring, A4XX_RB_BLEND_ALPHA_F32(bc[3]));
+
+   /* Resources and constants */
+   struct fd4vk_bound bound;
+   struct fd4vk_descriptor ssbos[FD4VK_MAX_SSBOS];
+   uint32_t ssbo_count = MIN2(pipeline->ssbo_count, FD4VK_MAX_SSBOS);
+   gather_textures(&cmd->gfx, pipeline, &bound);
+   gather_buffers(&cmd->gfx, pipeline, false, ssbos, ssbo_count);
+
+   emit_textures(cmd, ring, SB4_VS_TEX, REG_A4XX_TPL1_TP_VS_BORDER_COLOR_BASE_ADDR,
+                 vp, pipeline, &bound);
+   emit_textures(cmd, ring, SB4_FS_TEX, REG_A4XX_TPL1_TP_FS_BORDER_COLOR_BASE_ADDR,
+                 fp, pipeline, &bound);
+   emit_ssbos(ring, SB4_SSBO, ssbo_count, ssbos);
+   emit_images(ring, SB4_FS_TEX, SB4_SSBO, fp, pipeline, &bound);
+
+   emit_consts(cmd, ring, SB4_VS_SHADER, &cmd->gfx, pipeline, vp, cmd->push);
+   emit_immediates(ring, SB4_VS_SHADER, vp);
+   emit_vs_driver_params(ring, vp, vtxid_base, instid_base, indexed);
+   emit_consts(cmd, ring, SB4_FS_SHADER, &cmd->gfx, pipeline, fp, cmd->push);
+   emit_immediates(ring, SB4_FS_SHADER, fp);
+
+   OUT_PKT0(ring, REG_A4XX_VFD_INDEX_OFFSET, 2);
+   OUT_RING(ring, vtxid_base);
+   OUT_RING(ring, instid_base);
+   OUT_PKT0(ring, REG_A4XX_PC_RESTART_INDEX, 1);
+   OUT_RING(ring, indexed && dyn->ia.primitive_restart_enable
+                     ? (g->ib.index_size == 1 ? 0xff
+                        : g->ib.index_size == 2 ? 0xffff : 0xffffffff)
+                     : 0xffffffff);
+}
+
+static uint32_t
+draw_initiator(enum pc_di_primtype prim, enum pc_di_src_sel src,
+               uint32_t index_size)
+{
+   enum a4xx_index_size isz = index_size == 1 ? INDEX4_SIZE_8_BIT
+                              : index_size == 2 ? INDEX4_SIZE_16_BIT
+                                                : INDEX4_SIZE_32_BIT;
+   return CP_DRAW_INDX_OFFSET_0_PRIM_TYPE(prim) |
+          CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(src) |
+          CP_DRAW_INDX_OFFSET_0_INDEX_SIZE(isz) |
+          CP_DRAW_INDX_OFFSET_0_VIS_CULL(IGNORE_VISIBILITY);
+}
+
+/* Variants for the bound textures of a graphics pipeline */
+static bool
+gfx_variants(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline,
+             const struct ir3_shader_variant **vp,
+             const struct ir3_shader_variant **fp)
+{
+   *vp = pipeline->vs;
+   *fp = pipeline->fs;
+   if (!pipeline->uses_tg4)
+      return true;
+
+   struct fd4vk_bound bound;
+   gather_textures(&cmd->gfx, pipeline, &bound);
+   struct ir3_shader_key key = { .has_per_samp = true };
+   for (uint32_t i = 0; i < MIN2(pipeline->tex_count, 16); i++) {
+      const struct fd4vk_descriptor *d = &bound.tex[i];
+      uint16_t swz = d->iview ? d->iview->swizzle_key
+                     : d->bview ? d->bview->swizzle_key : 0x688;
+      key.vsampler_swizzles[i] = swz;
+      key.fsampler_swizzles[i] = swz;
+   }
+   *vp = gfx_variant(cmd->device, pipeline->vs_shader, &key);
+   *fp = gfx_variant(cmd->device, pipeline->fs_shader, &key);
+   return *vp && *fp;
+}
+
+static struct fd_ringbuffer *
+draw_begin(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline **pipeline,
+           const struct ir3_shader_variant **vp,
+           const struct ir3_shader_variant **fp, uint32_t extra)
+{
+   *pipeline = cmd->gfx.pipeline;
+   if (!*pipeline || !cmd->gfx_state.rendering)
+      return NULL;
+   if (!gfx_variants(cmd, *pipeline, vp, fp)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return NULL;
+   }
+   return fd4vk_cs_reserve(cmd, 2400 + 4 * ((*vp)->imm_state.count +
+                                            (*fp)->imm_state.count) +
+                                   16 * ((*pipeline)->tex_count +
+                                         (*pipeline)->img_count) +
+                                   extra);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
+              uint32_t instanceCount, uint32_t firstVertex,
+              uint32_t firstInstance)
+{
+   VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+   const struct ir3_shader_variant *vp, *fp;
+   struct fd4vk_pipeline *pipeline;
+
+   if (!vertexCount || !instanceCount)
+      return;
+   struct fd_ringbuffer *ring = draw_begin(cmd, &pipeline, &vp, &fp, 8);
+   if (!ring)
+      return;
+
+   emit_draw_state(cmd, ring, pipeline, vp, fp, false, firstVertex,
+                   firstInstance);
+   OUT_PKT3(ring, CP_DRAW_INDX_OFFSET, 3);
+   OUT_RING(ring, draw_initiator(prim_type(cmd->vk.dynamic_graphics_state.ia.primitive_topology),
+                                 DI_SRC_SEL_AUTO_INDEX, 4));
+   OUT_RING(ring, instanceCount);
+   OUT_RING(ring, vertexCount);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount,
+                     uint32_t instanceCount, uint32_t firstIndex,
+                     int32_t vertexOffset, uint32_t firstInstance)
+{
+   VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+   struct fd4vk_gfx_state *g = &cmd->gfx_state;
+   const struct ir3_shader_variant *vp, *fp;
+   struct fd4vk_pipeline *pipeline;
+
+   if (!indexCount || !instanceCount || !g->ib.bo)
+      return;
+   struct fd_ringbuffer *ring = draw_begin(cmd, &pipeline, &vp, &fp, 8);
+   if (!ring)
+      return;
+
+   emit_draw_state(cmd, ring, pipeline, vp, fp, true, vertexOffset,
+                   firstInstance);
+   OUT_PKT3(ring, CP_DRAW_INDX_OFFSET, 6);
+   OUT_RING(ring, draw_initiator(prim_type(cmd->vk.dynamic_graphics_state.ia.primitive_topology),
+                                 DI_SRC_SEL_DMA, g->ib.index_size));
+   OUT_RING(ring, instanceCount);
+   OUT_RING(ring, indexCount);
+   OUT_RING(ring, 0x0);
+   OUT_RELOC(ring, g->ib.bo, g->ib.offset + (uint64_t)firstIndex * g->ib.index_size,
+             0, 0);
+   OUT_RING(ring, indexCount * g->ib.index_size);
+}
+
+static void
+draw_indirect(struct fd4vk_cmd_buffer *cmd, struct fd4vk_buffer *buffer,
+              VkDeviceSize offset, uint32_t drawCount, uint32_t stride,
+              bool indexed)
+{
+   struct fd4vk_gfx_state *g = &cmd->gfx_state;
+   const struct ir3_shader_variant *vp, *fp;
+   struct fd4vk_pipeline *pipeline;
+
+   if (indexed && !g->ib.bo)
+      return;
+
+   for (uint32_t i = 0; i < drawCount; i++) {
+      struct fd_ringbuffer *ring = draw_begin(cmd, &pipeline, &vp, &fp, 16);
+      if (!ring)
+         return;
+      uint64_t off = buffer->offset + offset + (uint64_t)i * stride;
+      enum pc_di_primtype prim =
+         prim_type(cmd->vk.dynamic_graphics_state.ia.primitive_topology);
+
+      /* The base vertex/instance of the driver params are not known here */
+      emit_draw_state(cmd, ring, pipeline, vp, fp, indexed, 0, 0);
+
+      OUT_PKT3(ring, CP_EVENT_WRITE, 1);
+      OUT_RING(ring, CACHE_FLUSH);
+      OUT_PKT3(ring, CP_WAIT_FOR_IDLE, 1);
+      OUT_RING(ring, 0);
+      if (indexed) {
+         OUT_PKT3(ring, CP_DRAW_INDX_INDIRECT, 4);
+         OUT_RING(ring, draw_initiator(prim, DI_SRC_SEL_DMA, g->ib.index_size));
+         OUT_RELOC(ring, g->ib.bo, g->ib.offset, 0, 0);
+         OUT_RING(ring, A4XX_CP_DRAW_INDX_INDIRECT_2_INDX_SIZE(g->ib.size));
+         OUT_RELOC(ring, buffer->mem->bo, off, 0, 0);
+      } else {
+         OUT_PKT3(ring, CP_DRAW_INDIRECT, 2);
+         OUT_RING(ring, draw_initiator(prim, DI_SRC_SEL_AUTO_INDEX, 4));
+         OUT_RELOC(ring, buffer->mem->bo, off, 0, 0);
+      }
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_CmdDrawIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
+                      VkDeviceSize offset, uint32_t drawCount, uint32_t stride)
+{
+   VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(fd4vk_buffer, buffer, _buffer);
+   draw_indirect(cmd, buffer, offset, drawCount, stride, false);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_CmdDrawIndexedIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
+                             VkDeviceSize offset, uint32_t drawCount,
+                             uint32_t stride)
+{
+   VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(fd4vk_buffer, buffer, _buffer);
+   draw_indirect(cmd, buffer, offset, drawCount, stride, true);
+}
+
+/* Internal graphics pipelines */
+
+static VkResult
+gfx_meta_pipeline(struct fd4vk_device *device, const uint32_t *fs_code,
+                  size_t fs_size, VkPipeline *out)
+{
+   VkDevice _device = fd4vk_device_to_handle(device);
+   VK_FROM_HANDLE(vk_pipeline_layout, layout, device->gfx_meta_layout);
+   const VkShaderModuleCreateInfo vs_smci = {
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(fd4vk_rect_spv),
+      .pCode = fd4vk_rect_spv,
+   };
+   const VkShaderModuleCreateInfo fs_smci = {
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = fs_size,
+      .pCode = fs_code,
+   };
+   const VkPipelineShaderStageCreateInfo vs = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+      .pNext = &vs_smci,
+      .stage = VK_SHADER_STAGE_VERTEX_BIT,
+      .pName = "main",
+   };
+   const VkPipelineShaderStageCreateInfo fs = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+      .pNext = &fs_smci,
+      .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
+      .pName = "main",
+   };
+   struct fd4vk_pipeline *pipeline =
+      vk_object_zalloc(&device->vk, NULL, sizeof(*pipeline),
+                       VK_OBJECT_TYPE_PIPELINE);
+   if (!pipeline)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   VkResult result = gfx_pipeline_compile(device, pipeline, layout, &vs, &fs);
+   *out = fd4vk_pipeline_to_handle(pipeline);
+   if (result != VK_SUCCESS) {
+      fd4vk_DestroyPipeline(_device, *out, NULL);
+      *out = VK_NULL_HANDLE;
+   }
+   return result;
+}
+
+static bool
+gfx_meta_get(struct fd4vk_cmd_buffer *cmd)
+{
+   struct fd4vk_device *device = cmd->device;
+   VkDevice _device = fd4vk_device_to_handle(device);
+   VkResult result = VK_SUCCESS;
+
+   simple_mtx_lock(&device->meta_lock);
+   if (!device->gfx_meta_set_layout) {
+      const VkDescriptorSetLayoutBinding binding = {
+         0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+         VK_SHADER_STAGE_FRAGMENT_BIT,
+      };
+      const VkDescriptorSetLayoutCreateInfo dslci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 1,
+         .pBindings = &binding,
+      };
+      result = fd4vk_CreateDescriptorSetLayout(_device, &dslci, NULL,
+                                               &device->gfx_meta_set_layout);
+   }
+   if (result == VK_SUCCESS && !device->gfx_meta_layout) {
+      const VkPushConstantRange range = {
+         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, 160,
+      };
+      const VkPipelineLayoutCreateInfo plci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .setLayoutCount = 1,
+         .pSetLayouts = &device->gfx_meta_set_layout,
+         .pushConstantRangeCount = 1,
+         .pPushConstantRanges = &range,
+      };
+      result = device->vk.dispatch_table.CreatePipelineLayout(
+         _device, &plci, NULL, &device->gfx_meta_layout);
+   }
+   if (result == VK_SUCCESS && !device->clear_pipeline)
+      result = gfx_meta_pipeline(device, fd4vk_clear_spv, sizeof(fd4vk_clear_spv),
+                                 &device->clear_pipeline);
+   static const struct { const uint32_t *code; size_t size; } restore[3] = {
+      { fd4vk_restore_f_spv, sizeof(fd4vk_restore_f_spv) },
+      { fd4vk_restore_u_spv, sizeof(fd4vk_restore_u_spv) },
+      { fd4vk_restore_i_spv, sizeof(fd4vk_restore_i_spv) },
+   };
+   for (unsigned i = 0; i < 3 && result == VK_SUCCESS; i++) {
+      if (!device->restore_pipeline[i])
+         result = gfx_meta_pipeline(device, restore[i].code, restore[i].size,
+                                    &device->restore_pipeline[i]);
+   }
+   simple_mtx_unlock(&device->meta_lock);
+
+   if (result != VK_SUCCESS)
+      vk_command_buffer_set_error(&cmd->vk, result);
+   return result == VK_SUCCESS;
+}
+
+void
+fd4vk_gfx_meta_finish(struct fd4vk_device *device)
+{
+   VkDevice _device = fd4vk_device_to_handle(device);
+
+   fd4vk_DestroyPipeline(_device, device->clear_pipeline, NULL);
+   for (unsigned i = 0; i < 3; i++)
+      fd4vk_DestroyPipeline(_device, device->restore_pipeline[i], NULL);
+   if (device->gfx_meta_layout)
+      device->vk.dispatch_table.DestroyPipelineLayout(
+         _device, device->gfx_meta_layout, NULL);
+   if (device->gfx_meta_set_layout)
+      vk_descriptor_set_layout_unref(
+         &device->vk,
+         vk_descriptor_set_layout_from_handle(device->gfx_meta_set_layout));
+}
+
+/* Render passes */
+
+struct fd4vk_gmem {
+   uint32_t bin_w, bin_h, nbins_x, nbins_y;
+   uint32_t minx, miny, width, height;
+};
+
+static bool
+layout_gmem(struct fd4vk_cmd_buffer *cmd, struct fd4vk_gmem *gmem,
+            uint32_t nbins_x, uint32_t nbins_y)
+{
+   const struct fd_dev_info *info = fd_dev_info_raw(&cmd->device->pdev->dev_id);
+   struct fd4vk_gfx_state *g = &cmd->gfx_state;
+   const uint32_t gmem_align = 0x1000;
+   uint32_t total = 0;
+
+   uint32_t bin_w = align(DIV_ROUND_UP(gmem->width, nbins_x), info->tile_align_w);
+   uint32_t bin_h = align(DIV_ROUND_UP(gmem->height, nbins_y), info->tile_align_h);
+   if (bin_w > info->tile_max_w || bin_h > info->tile_max_h)
+      return false;
+
+   gmem->bin_w = bin_w;
+   gmem->bin_h = bin_h;
+   gmem->nbins_x = DIV_ROUND_UP(gmem->width, bin_w);
+   gmem->nbins_y = DIV_ROUND_UP(gmem->height, bin_h);
+
+   for (unsigned i = 0; i < g->color_count; i++) {
+      if (!g->color[i].view)
+         continue;
+      g->color[i].gmem_base = align(total, gmem_align);
+      total = g->color[i].gmem_base + g->color[i].cpp * bin_w * bin_h;
+   }
+   if (g->zs.view) {
+      g->zs.gmem_base = align(total, gmem_align);
+      total = g->zs.gmem_base + g->zs.cpp * bin_w * bin_h;
+   }
+   return total <= cmd->device->pdev->gmem_size;
+}
+
+static void
+calc_gmem(struct fd4vk_cmd_buffer *cmd, struct fd4vk_gmem *gmem)
+{
+   const struct fd_dev_info *info = fd_dev_info_raw(&cmd->device->pdev->dev_id);
+   struct fd4vk_gfx_state *g = &cmd->gfx_state;
+   uint32_t nbins_x = 1, nbins_y = 1;
+
+   gmem->minx = g->area.offset.x & ~(info->tile_align_w - 1);
+   gmem->miny = g->area.offset.y & ~(info->tile_align_h - 1);
+   gmem->width = g->area.offset.x + g->area.extent.width - gmem->minx;
+   gmem->height = g->area.offset.y + g->area.extent.height - gmem->miny;
+
+   while (align(DIV_ROUND_UP(gmem->width, nbins_x), info->tile_align_w) >
+          info->tile_max_w)
+      nbins_x++;
+   while (align(DIV_ROUND_UP(gmem->height, nbins_y), info->tile_align_h) >
+          info->tile_max_h)
+      nbins_y++;
+   while (!layout_gmem(cmd, gmem, nbins_x, nbins_y)) {
+      if (nbins_y > nbins_x)
+         nbins_x++;
+      else
+         nbins_y++;
+   }
+}
+
+static void
+fill_attachment(struct fd4vk_attachment *att, const VkRenderingAttachmentInfo *info,
+                VkImageAspectFlags aspect)
+{
+   VK_FROM_HANDLE(fd4vk_image_view, view, info ? info->imageView : VK_NULL_HANDLE);
+
+   memset(att, 0, sizeof(*att));
+   if (!view)
+      return;
+   att->view = view;
+   att->load = info->loadOp;
+   att->store = info->storeOp;
+   att->clear = info->clearValue;
+   att->format = vk_format_to_pipe_format(view->vk.format);
+   att->cpp = util_format_get_blocksize(att->format);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_CmdBeginRendering(VkCommandBuffer commandBuffer,
+                        const VkRenderingInfo *pRenderingInfo)
+{
+   VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+   struct fd4vk_gfx_state *g = &cmd->gfx_state;
+
+   g->area = pRenderingInfo->renderArea;
+   bool resuming = pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT;
+   bool suspending = pRenderingInfo->flags & VK_RENDERING_SUSPENDING_BIT;
+   g->color_count = MIN2(pRenderingInfo->colorAttachmentCount, FD4VK_MAX_RTS);
+   for (unsigned i = 0; i < g->color_count; i++)
+      fill_attachment(&g->color[i], &pRenderingInfo->pColorAttachments[i],
+                      VK_IMAGE_ASPECT_COLOR_BIT);
+
+   const VkRenderingAttachmentInfo *d = pRenderingInfo->pDepthAttachment;
+   const VkRenderingAttachmentInfo *s = pRenderingInfo->pStencilAttachment;
+   if (d && d->imageView == VK_NULL_HANDLE)
+      d = NULL;
+   if (s && s->imageView == VK_NULL_HANDLE)
+      s = NULL;
+   fill_attachment(&g->zs, d ? d : s, 0);
+   g->has_depth = d != NULL;
+   g->has_stencil = s != NULL;
+   if (g->zs.view && g->zs.format == PIPE_FORMAT_Z24_UNORM_S8_UINT) {
+      /* Both aspects live in one GMEM buffer */
+      if (!d)
+         g->zs.load = VK_ATTACHMENT_LOAD_OP_LOAD;
+      g->stencil_load = s ? s->loadOp : VK_ATTACHMENT_LOAD_OP_LOAD;
+      g->stencil_store = s ? s->storeOp : VK_ATTACHMENT_STORE_OP_STORE;
+      if (s)
+         g->zs.clear.depthStencil.stencil = s->clearValue.depthStencil.stencil;
+      if (!d) {
+         g->zs.store = VK_ATTACHMENT_STORE_OP_STORE;
+      }
+   } else {
+      g->stencil_load = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      g->stencil_store = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+   }
+
+   /* Split passes keep their contents in memory across the split */
+   for (unsigned i = 0; i < g->color_count; i++) {
+      if (resuming)
+         g->color[i].load = VK_ATTACHMENT_LOAD_OP_LOAD;
+      if (suspending)
+         g->color[i].store = VK_ATTACHMENT_STORE_OP_STORE;
+   }
+   if (resuming)
+      g->zs.load = g->stencil_load = VK_ATTACHMENT_LOAD_OP_LOAD;
+   if (suspending)
+      g->zs.store = g->stencil_store = VK_ATTACHMENT_STORE_OP_STORE;
+
+   /* Record the pass into its own chunks */
+   g->main_ring = cmd->ring;
+   cmd->ring = NULL;
+   cmd->cur_chunks = &g->pass_chunks;
+   g->rendering = true;
+}
+
+/* MRT setup of a tile, as emit_mrt(): attachments at their GMEM bases */
+static void
+emit_gmem_mrts(struct fd_ringbuffer *ring, const struct fd4vk_attachment *atts,
+               uint32_t count, uint32_t bin_w, bool decode_srgb)
+{
+   for (unsigned i = 0; i < A4XX_MAX_RENDER_TARGETS; i++) {
+      enum a4xx_color_fmt format = 0;
+      enum a3xx_color_swap swap = WZYX;
+      bool srgb = false;
+      uint32_t stride = 0, base = 0;
+
+      if (i < count && atts[i].view) {
+         format = fd4_pipe2color(atts[i].format);
+         swap = fd4_pipe2swap(atts[i].format);
+         srgb = decode_srgb && util_format_is_srgb(atts[i].format);
+         stride = bin_w * atts[i].cpp;
+         base = atts[i].gmem_base;
+      }
+
+      OUT_PKT0(ring, REG_A4XX_RB_MRT_BUF_INFO(i), 3);
+      OUT_RING(ring, A4XX_RB_MRT_BUF_INFO_COLOR_FORMAT(format) |
+                        A4XX_RB_MRT_BUF_INFO_COLOR_TILE_MODE(2) |
+                        A4XX_RB_MRT_BUF_INFO_COLOR_BUF_PITCH(stride) |
+                        A4XX_RB_MRT_BUF_INFO_COLOR_SWAP(swap) |
+                        COND(srgb, A4XX_RB_MRT_BUF_INFO_COLOR_SRGB));
+      OUT_RING(ring, base);
+      OUT_RING(ring, A4XX_RB_MRT_CONTROL3_STRIDE(stride));
+   }
+}
+
+/* State of internal rect draws: no tests, no blending, full viewport */
+static void
+emit_internal_state(struct fd_ringbuffer *ring, uint32_t fb_w, uint32_t fb_h,
+                    uint32_t comp_mask, uint32_t render_comps)
+{
+   OUT_PKT0(ring, REG_A4XX_RB_ALPHA_CONTROL, 1);
+   OUT_RING(ring, A4XX_RB_ALPHA_CONTROL_ALPHA_TEST_FUNC(FUNC_ALWAYS));
+   OUT_PKT0(ring, REG_A4XX_RB_STENCIL_CONTROL, 2);
+   OUT_RING(ring, 0);
+   OUT_RING(ring, 0);
+   OUT_PKT0(ring, REG_A4XX_RB_DEPTH_CONTROL, 1);
+   OUT_RING(ring, A4XX_RB_DEPTH_CONTROL_ZFUNC(FUNC_ALWAYS));
+   OUT_PKT0(ring, REG_A4XX_GRAS_ALPHA_CONTROL, 1);
+   OUT_RING(ring, 0);
+   OUT_PKT0(ring, REG_A4XX_GRAS_SU_MODE_CONTROL, 1);
+   OUT_RING(ring, A4XX_GRAS_SU_MODE_CONTROL_LINEHALFWIDTH(0) |
+                     A4XX_GRAS_SU_MODE_CONTROL_RENDERING_PASS);
+   OUT_PKT0(ring, REG_A4XX_GRAS_CL_CLIP_CNTL, 1);
+   OUT_RING(ring, 0x80000 | A4XX_GRAS_CL_CLIP_CNTL_ZERO_GB_SCALE_Z);
+   OUT_PKT0(ring, REG_A4XX_PC_PRIM_VTX_CNTL, 2);
+   OUT_RING(ring, A4XX_PC_PRIM_VTX_CNTL_PROVOKING_VTX_LAST);
+   OUT_RING(ring, 0);
+
+   OUT_PKT3(ring, CP_WAIT_FOR_IDLE, 1);
+   OUT_RING(ring, 0);
+   OUT_PKT0(ring, REG_A4XX_GRAS_CL_VPORT_XOFFSET_0, 6);
+   OUT_RING(ring, A4XX_GRAS_CL_VPORT_XOFFSET_0(fb_w / 2.0f));
+   OUT_RING(ring, A4XX_GRAS_CL_VPORT_XSCALE_0(fb_w / 2.0f));
+   OUT_RING(ring, A4XX_GRAS_CL_VPORT_YOFFSET_0(fb_h / 2.0f));
+   OUT_RING(ring, A4XX_GRAS_CL_VPORT_YSCALE_0(fb_h / 2.0f));
+   OUT_RING(ring, A4XX_GRAS_CL_VPORT_ZOFFSET_0(0.0f));
+   OUT_RING(ring, A4XX_GRAS_CL_VPORT_ZSCALE_0(1.0f));
+   OUT_PKT0(ring, REG_A4XX_RB_VPORT_Z_CLAMP(0), 2);
+   OUT_RING(ring, 0);
+   OUT_RING(ring, 0xffffffff);
+
+   OUT_PKT0(ring, REG_A4XX_GRAS_SC_WINDOW_SCISSOR_BR, 2);
+   OUT_RING(ring, A4XX_GRAS_SC_WINDOW_SCISSOR_BR_X(fb_w - 1) |
+                     A4XX_GRAS_SC_WINDOW_SCISSOR_BR_Y(fb_h - 1));
+   OUT_RING(ring, A4XX_GRAS_SC_WINDOW_SCISSOR_TL_X(0) |
+                     A4XX_GRAS_SC_WINDOW_SCISSOR_TL_Y(0));
+
+   for (unsigned i = 0; i < A4XX_MAX_RENDER_TARGETS; i++) {
+      OUT_PKT0(ring, REG_A4XX_RB_MRT_CONTROL(i), 1);
+      OUT_RING(ring, A4XX_RB_MRT_CONTROL_ROP_CODE(ROP_COPY) |
+                        A4XX_RB_MRT_CONTROL_COMPONENT_ENABLE((comp_mask >> (4 * i)) & 0xf));
+      OUT_PKT0(ring, REG_A4XX_RB_MRT_BLEND_CONTROL(i), 1);
+      OUT_RING(ring, A4XX_RB_MRT_BLEND_CONTROL_RGB_SRC_FACTOR(FACTOR_ONE) |
+                        A4XX_RB_MRT_BLEND_CONTROL_RGB_BLEND_OPCODE(BLEND_DST_PLUS_SRC) |
+                        A4XX_RB_MRT_BLEND_CONTROL_RGB_DEST_FACTOR(FACTOR_ZERO) |
+                        A4XX_RB_MRT_BLEND_CONTROL_ALPHA_SRC_FACTOR(FACTOR_ONE) |
+                        A4XX_RB_MRT_BLEND_CONTROL_ALPHA_BLEND_OPCODE(BLEND_DST_PLUS_SRC) |
+                        A4XX_RB_MRT_BLEND_CONTROL_ALPHA_DEST_FACTOR(FACTOR_ZERO));
+   }
+   OUT_PKT0(ring, REG_A4XX_RB_FS_OUTPUT, 1);
+   OUT_RING(ring, A4XX_RB_FS_OUTPUT_INDEPENDENT_BLEND |
+                     A4XX_RB_FS_OUTPUT_SAMPLE_MASK(0xffff));
+   OUT_PKT0(ring, REG_A4XX_RB_RENDER_COMPONENTS, 1);
+   OUT_RING(ring, render_comps);
+
+   OUT_PKT0(ring, REG_A4XX_VFD_INDEX_OFFSET, 2);
+   OUT_RING(ring, 0);
+   OUT_RING(ring, 0);
+}
+
+/* A rect from (x0, y0) to (x1, y1) in pixels of an fb_w x fb_h framebuffer,
+ * with the internal pipeline's push constants */
+static void
+emit_rect(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
+          struct fd4vk_pipeline *pipeline, uint32_t *push, uint32_t fb_w,
+          uint32_t fb_h, VkRect2D rect, float depth)
+{
+   float *f = (float *)push;
+   f[0] = rect.offset.x * 2.0f / fb_w - 1.0f;
+   f[1] = rect.offset.y * 2.0f / fb_h - 1.0f;
+   f[2] = (rect.offset.x + rect.extent.width) * 2.0f / fb_w - 1.0f;
+   f[3] = (rect.offset.y + rect.extent.height) * 2.0f / fb_h - 1.0f;
+   f[4] = depth;
+
+   emit_consts(cmd, ring, SB4_VS_SHADER, NULL, pipeline, pipeline->vs, push);
+   emit_immediates(ring, SB4_VS_SHADER, pipeline->vs);
+   emit_vs_driver_params(ring, pipeline->vs, 0, 0, false);
+   emit_consts(cmd, ring, SB4_FS_SHADER, NULL, pipeline, pipeline->fs, push);
+   emit_immediates(ring, SB4_FS_SHADER, pipeline->fs);
+   emit_vertex_bufs(cmd, ring, pipeline->vs);
+
+   OUT_PKT3(ring, CP_DRAW_INDX_OFFSET, 3);
+   OUT_RING(ring, draw_initiator(DI_PT_RECTLIST, DI_SRC_SEL_AUTO_INDEX, 1));
+   OUT_RING(ring, 1);
+   OUT_RING(ring, 2);
+}
+
+/* Pack a clear color into the raw dwords the FS outputs for a format */
+static void
+clear_color_raw(enum pipe_format format, const VkClearColorValue *c,
+                uint32_t out[4])
+{
+   memcpy(out, c->uint32, 16);
+   (void)format;
+}
+
+/* Clear attachments in GMEM over a rect; cmask: color attachments, zs:
+ * VK_IMAGE_ASPECT_DEPTH/STENCIL bits */
+static void
+emit_gmem_clear(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
+                uint32_t fb_w, uint32_t fb_h, VkRect2D rect, uint32_t cmask,
+                const VkClearColorValue *colors, VkImageAspectFlags zs,
+                float depth, uint32_t stencil)
+{
+   struct fd4vk_gfx_state *g = &cmd->gfx_state;
+   struct fd4vk_pipeline *pipeline =
+      fd4vk_pipeline_from_handle(cmd->device->clear_pipeline);
+   struct fd4vk_mrt mrts[FD4VK_MAX_RTS] = { 0 };
+   uint32_t push[FD4VK_MAX_PUSH_CONSTANTS / 4] = { 0 };
+   uint32_t comps = 0, nr = MAX2(g->color_count, 1);
+
+   for (unsigned i = 0; i < g->color_count; i++) {
+      if (!g->color[i].view)
+         continue;
+      mrts[i].format = g->color[i].format;
+      if (cmask & (1 << i)) {
+         comps |= 0xf << (4 * i);
+         clear_color_raw(g->color[i].format, &colors[i], &push[8 + 4 * i]);
+      }
+   }
+
+   emit_program(ring, pipeline->vs, pipeline->fs, nr, mrts, false);
+   emit_internal_state(ring, fb_w, fb_h, comps, comps);
+
+   if (zs) {
+      bool d = zs & VK_IMAGE_ASPECT_DEPTH_BIT, s = zs & VK_IMAGE_ASPECT_STENCIL_BIT;
+      OUT_PKT0(ring, REG_A4XX_RB_DEPTH_CONTROL, 1);
+      OUT_RING(ring, A4XX_RB_DEPTH_CONTROL_ZFUNC(FUNC_ALWAYS) |
+                        COND(d, A4XX_RB_DEPTH_CONTROL_Z_TEST_ENABLE |
+                                   A4XX_RB_DEPTH_CONTROL_Z_WRITE_ENABLE));
+      OUT_PKT0(ring, REG_A4XX_RB_STENCIL_CONTROL, 2);
+      OUT_RING(ring, COND(s, A4XX_RB_STENCIL_CONTROL_STENCIL_ENABLE |
+                                A4XX_RB_STENCIL_CONTROL_STENCIL_ENABLE_BF |
+                                A4XX_RB_STENCIL_CONTROL_FUNC(FUNC_ALWAYS) |
+                                A4XX_RB_STENCIL_CONTROL_ZPASS(STENCIL_REPLACE) |
+                                A4XX_RB_STENCIL_CONTROL_FAIL(STENCIL_REPLACE) |
+                                A4XX_RB_STENCIL_CONTROL_ZFAIL(STENCIL_REPLACE) |
+                                A4XX_RB_STENCIL_CONTROL_FUNC_BF(FUNC_ALWAYS) |
+                                A4XX_RB_STENCIL_CONTROL_ZPASS_BF(STENCIL_REPLACE) |
+                                A4XX_RB_STENCIL_CONTROL_FAIL_BF(STENCIL_REPLACE) |
+                                A4XX_RB_STENCIL_CONTROL_ZFAIL_BF(STENCIL_REPLACE)));
+      OUT_RING(ring, COND(s, A4XX_RB_STENCIL_CONTROL2_STENCIL_BUFFER));
+      OUT_PKT0(ring, REG_A4XX_RB_STENCILREFMASK, 2);
+      OUT_RING(ring, 0xff000000 | A4XX_RB_STENCILREFMASK_STENCILREF(stencil) |
+                        A4XX_RB_STENCILREFMASK_STENCILMASK(0xff) |
+                        A4XX_RB_STENCILREFMASK_STENCILWRITEMASK(0xff));
+      OUT_RING(ring, 0xff000000 | A4XX_RB_STENCILREFMASK_BF_STENCILREF(stencil) |
+                        A4XX_RB_STENCILREFMASK_BF_STENCILMASK(0xff) |
+                        A4XX_RB_STENCILREFMASK_BF_STENCILWRITEMASK(0xff));
+   }
+
+   emit_rect(cmd, ring, pipeline, push, fb_w, fb_h, rect, depth);
+}
+
+/* Load an attachment from memory into GMEM for the tile, as
+ * emit_mem2gmem_surf(): texel fetches of the attachment written as color */
+static void
+emit_gmem_restore(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
+                  const struct fd4vk_attachment *att, uint32_t bin_w,
+                  uint32_t fb_w, uint32_t fb_h, VkRect2D rect)
+{
+   struct fd4vk_image_view *iv = att->view;
+   enum pipe_format format = att->format;
+   enum pipe_format tex_format = format;
+   unsigned kind = 0;
+
+   if (util_format_is_depth_or_stencil(format)) {
+      tex_format = format == PIPE_FORMAT_Z16_UNORM ? PIPE_FORMAT_R8G8_UNORM
+                                                   : PIPE_FORMAT_R8G8B8A8_UNORM;
+   } else {
+      format = util_format_linear(format);
+      tex_format = format;
+      kind = util_format_is_pure_uint(format) ? 1
+             : util_format_is_pure_sint(format) ? 2 : 0;
+   }
+
+   struct fd4vk_pipeline *pipeline =
+      fd4vk_pipeline_from_handle(cmd->device->restore_pipeline[kind]);
+   struct fd4vk_attachment one = *att;
+   one.format = format;
+   struct fd4vk_mrt mrt = { .format = util_format_is_depth_or_stencil(format)
+                                         ? tex_format : format };
+
+   emit_gmem_mrts(ring, &one, 1, bin_w, false);
+   emit_program(ring, pipeline->vs, pipeline->fs, 1, &mrt, false);
+   emit_internal_state(ring, fb_w, fb_h, 0xf, 0xf);
+
+   /* The attachment as a 2D texture */
+   const struct fdl_layout *l = &iv->image->layout;
+   uint32_t lvl = iv->vk.base_mip_level;
+   struct fd4vk_image_view tex = *iv;
+   tex.tex[0] = A4XX_TEX_CONST_0_FMT(fd4_pipe2tex(tex_format)) |
+                A4XX_TEX_CONST_0_TYPE(A4XX_TEX_2D) |
+                fd4_tex_swiz(tex_format, PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y,
+                             PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W);
+   tex.tex[1] = A4XX_TEX_CONST_1_WIDTH(u_minify(iv->image->vk.extent.width, lvl)) |
+                A4XX_TEX_CONST_1_HEIGHT(u_minify(iv->image->vk.extent.height, lvl));
+   tex.tex[2] = A4XX_TEX_CONST_2_PITCHALIGN(l->pitchalign - 5) |
+                A4XX_TEX_CONST_2_PITCH(fdl_pitch(l, lvl));
+   tex.tex[3] = 0;
+   tex.tex4 = 0;
+   const struct fd4vk_sampler nearest = {
+      .samp = {
+         A4XX_TEX_SAMP_0_XY_MAG(A4XX_TEX_NEAREST) |
+            A4XX_TEX_SAMP_0_XY_MIN(A4XX_TEX_NEAREST) |
+            A4XX_TEX_SAMP_0_WRAP_S(A4XX_TEX_CLAMP_TO_EDGE) |
+            A4XX_TEX_SAMP_0_WRAP_T(A4XX_TEX_CLAMP_TO_EDGE) |
+            A4XX_TEX_SAMP_0_WRAP_R(A4XX_TEX_REPEAT),
+         0,
+      },
+   };
+   struct fd4vk_bound bound;
+   memset(&bound, 0, sizeof(bound));
+   bound.tex[0].iview = &tex;
+   bound.samp[0] = (struct fd4vk_sampler *)&nearest;
+   emit_textures(cmd, ring, SB4_FS_TEX, REG_A4XX_TPL1_TP_FS_BORDER_COLOR_BASE_ADDR,
+                 pipeline->fs, pipeline, &bound);
+
+   uint32_t push[FD4VK_MAX_PUSH_CONSTANTS / 4] = { 0 };
+   emit_rect(cmd, ring, pipeline, push, fb_w, fb_h, rect, 0.0f);
+}
+
+/* Write a tile of an attachment from GMEM to memory, as emit_gmem2mem_surf() */
+static void
+emit_gmem_resolve(struct fd_ringbuffer *ring, const struct fd4vk_attachment *att)
+{
+   struct fd4vk_image_view *iv = att->view;
+   enum pipe_format format = att->format;
+   uint32_t lvl = iv->vk.base_mip_level;
+
+   if (!util_format_is_depth_or_stencil(format))
+      format = util_format_linear(format);
+   else
+      format = format == PIPE_FORMAT_Z16_UNORM ? PIPE_FORMAT_R8G8_UNORM
+                                               : PIPE_FORMAT_R8G8B8A8_UNORM;
+
+   OUT_PKT0(ring, REG_A4XX_RB_COPY_CONTROL, 4);
+   OUT_RING(ring, A4XX_RB_COPY_CONTROL_MSAA_RESOLVE(MSAA_ONE) |
+                     A4XX_RB_COPY_CONTROL_MODE(RB_COPY_RESOLVE) |
+                     A4XX_RB_COPY_CONTROL_GMEM_BASE(att->gmem_base));
+   OUT_RELOC(ring, iv->image->mem->bo, iv->offset, 0, 0);
+   OUT_RING(ring, A4XX_RB_COPY_DEST_PITCH_PITCH(fdl_pitch(&iv->image->layout, lvl)));
+   OUT_RING(ring, A4XX_RB_COPY_DEST_INFO_TILE(TILE4_LINEAR) |
+                     A4XX_RB_COPY_DEST_INFO_FORMAT(fd4_pipe2color(format)) |
+                     A4XX_RB_COPY_DEST_INFO_COMPONENT_ENABLE(0xf) |
+                     A4XX_RB_COPY_DEST_INFO_ENDIAN(ENDIAN_NONE) |
+                     A4XX_RB_COPY_DEST_INFO_SWAP(fd4_pipe2swap(format)));
+
+   OUT_PKT3(ring, CP_DRAW_INDX_OFFSET, 3);
+   OUT_RING(ring, draw_initiator(DI_PT_RECTLIST, DI_SRC_SEL_AUTO_INDEX, 1));
+   OUT_RING(ring, 1);
+   OUT_RING(ring, 2);
+}
+
+static void
+emit_tile_depth(struct fd_ringbuffer *ring, const struct fd4vk_gfx_state *g,
+                uint32_t bin_w)
+{
+   if (g->zs.view) {
+      OUT_PKT0(ring, REG_A4XX_RB_DEPTH_INFO, 3);
+      OUT_RING(ring, A4XX_RB_DEPTH_INFO_DEPTH_BASE(g->zs.gmem_base) |
+                        A4XX_RB_DEPTH_INFO_DEPTH_FORMAT(fd4_pipe2depth(g->zs.format)));
+      OUT_RING(ring, A4XX_RB_DEPTH_PITCH(g->zs.cpp * bin_w));
+      OUT_RING(ring, A4XX_RB_DEPTH_PITCH2(g->zs.cpp * bin_w));
+   } else {
+      OUT_PKT0(ring, REG_A4XX_RB_DEPTH_INFO, 3);
+      OUT_RING(ring, 0);
+      OUT_RING(ring, 0);
+      OUT_RING(ring, 0);
+   }
+   OUT_PKT0(ring, REG_A4XX_RB_STENCIL_INFO, 2);
+   OUT_RING(ring, 0);
+   OUT_RING(ring, 0);
+   OUT_PKT0(ring, REG_A4XX_GRAS_DEPTH_CONTROL, 1);
+   OUT_RING(ring, A4XX_GRAS_DEPTH_CONTROL_FORMAT(
+                     g->zs.view ? fd4_pipe2depth(g->zs.format) : DEPTH4_NONE));
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
+{
+   VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+   struct fd4vk_gfx_state *g = &cmd->gfx_state;
+   struct fd4vk_gmem gmem;
+
+   if (!g->rendering)
+      return;
+   g->rendering = false;
+
+   /* Back to the main command stream */
+   cmd->cur_chunks = &cmd->chunks;
+   cmd->ring = g->main_ring;
+
+   if (!g->area.extent.width || !g->area.extent.height || !gfx_meta_get(cmd))
+      goto out;
+
+   calc_gmem(cmd, &gmem);
+   uint32_t fb_w = g->area.offset.x + g->area.extent.width;
+   uint32_t fb_h = g->area.offset.y + g->area.extent.height;
+   unsigned pass_ibs = 0;
+   list_for_each_entry(struct fd4vk_cs_chunk, chunk, &g->pass_chunks, link)
+      pass_ibs += fd_ringbuffer_cmd_count(chunk->ring);
+
+   struct fd_ringbuffer *ring = fd4vk_cs_reserve(cmd, 512);
+   if (!ring)
+      goto out;
+
+   if (!cmd->restored) {
+      emit_restore(ring);
+      cmd->restored = true;
+   }
+   if (!cmd->gfx_restored) {
+      emit_gfx_restore(ring, cmd->device);
+      cmd->gfx_restored = true;
+   }
+
+   /* Flush earlier transfers and compute before reading attachments */
+   OUT_PKT3(ring, CP_EVENT_WRITE, 1);
+   OUT_RING(ring, CACHE_FLUSH);
+   OUT_PKT3(ring, CP_WAIT_FOR_IDLE, 1);
+   OUT_RING(ring, 0);
+   OUT_PKT0(ring, REG_A4XX_UCHE_INVALIDATE0, 2);
+   OUT_RING(ring, 0x00000000);
+   OUT_RING(ring, 0x00000012);
+
+   OUT_PKT0(ring, REG_A4XX_VSC_BIN_SIZE, 1);
+   OUT_RING(ring, A4XX_VSC_BIN_SIZE_WIDTH(gmem.bin_w) |
+                     A4XX_VSC_BIN_SIZE_HEIGHT(gmem.bin_h));
+   OUT_PKT0(ring, REG_A4XX_RB_FRAME_BUFFER_DIMENSION, 1);
+   OUT_RING(ring, A4XX_RB_FRAME_BUFFER_DIMENSION_WIDTH(fb_w) |
+                     A4XX_RB_FRAME_BUFFER_DIMENSION_HEIGHT(fb_h));
+   OUT_PKT0(ring, REG_A4XX_PC_VSTREAM_CONTROL, 1);
+   OUT_RING(ring, 0);
+
+   VkClearColorValue colors[FD4VK_MAX_RTS];
+   uint32_t clear_mask = 0;
+   for (unsigned i = 0; i < g->color_count; i++) {
+      colors[i] = g->color[i].clear.color;
+      if (g->color[i].view && g->color[i].load == VK_ATTACHMENT_LOAD_OP_CLEAR)
+         clear_mask |= 1 << i;
+   }
+   VkImageAspectFlags zs_clear = 0;
+   bool zs_restore = false;
+   if (g->zs.view) {
+      bool combined = g->zs.format == PIPE_FORMAT_Z24_UNORM_S8_UINT;
+      bool d_clear = g->has_depth && g->zs.load == VK_ATTACHMENT_LOAD_OP_CLEAR;
+      bool s_clear = combined && g->has_stencil &&
+                     g->stencil_load == VK_ATTACHMENT_LOAD_OP_CLEAR;
+      if (d_clear)
+         zs_clear |= VK_IMAGE_ASPECT_DEPTH_BIT;
+      if (s_clear)
+         zs_clear |= VK_IMAGE_ASPECT_STENCIL_BIT;
+      /* A partial clear needs the other aspect from memory */
+      zs_restore = g->zs.load == VK_ATTACHMENT_LOAD_OP_LOAD ||
+                   (combined && g->stencil_load == VK_ATTACHMENT_LOAD_OP_LOAD &&
+                    g->has_stencil);
+   }
+   bool zs_store = g->zs.view && (g->zs.store == VK_ATTACHMENT_STORE_OP_STORE ||
+                                  g->stencil_store == VK_ATTACHMENT_STORE_OP_STORE);
+
+   for (uint32_t ty = 0; ty < gmem.nbins_y; ty++) {
+      for (uint32_t tx = 0; tx < gmem.nbins_x; tx++) {
+         uint32_t x1 = gmem.minx + tx * gmem.bin_w;
+         uint32_t y1 = gmem.miny + ty * gmem.bin_h;
+         uint32_t x2 = MIN2(x1 + gmem.bin_w, fb_w) - 1;
+         uint32_t y2 = MIN2(y1 + gmem.bin_h, fb_h) - 1;
+         VkRect2D tile = { { x1, y1 }, { x2 - x1 + 1, y2 - y1 + 1 } };
+
+         ring = fd4vk_cs_reserve(cmd, 6000);
+         if (!ring)
+            goto out;
+
+         emit_tile_depth(ring, g, gmem.bin_w);
+
+         OUT_PKT3(ring, CP_SET_BIN, 3);
+         OUT_RING(ring, 0x00000000);
+         OUT_RING(ring, CP_SET_BIN_1_X1(x1) | CP_SET_BIN_1_Y1(y1));
+         OUT_RING(ring, CP_SET_BIN_2_X2(x2) | CP_SET_BIN_2_Y2(y2));
+
+         OUT_PKT0(ring, REG_A4XX_RB_BIN_OFFSET, 1);
+         OUT_RING(ring, A4XX_RB_BIN_OFFSET_X(x1) | A4XX_RB_BIN_OFFSET_Y(y1));
+         OUT_PKT0(ring, REG_A4XX_GRAS_SC_SCREEN_SCISSOR_TL, 2);
+         OUT_RING(ring, A4XX_GRAS_SC_SCREEN_SCISSOR_TL_X(x1) |
+                           A4XX_GRAS_SC_SCREEN_SCISSOR_TL_Y(y1));
+         OUT_RING(ring, A4XX_GRAS_SC_SCREEN_SCISSOR_BR_X(x2) |
+                           A4XX_GRAS_SC_SCREEN_SCISSOR_BR_Y(y2));
+         OUT_PKT0(ring, REG_A4XX_RB_MODE_CONTROL, 1);
+         OUT_RING(ring, A4XX_RB_MODE_CONTROL_WIDTH(gmem.bin_w) |
+                           A4XX_RB_MODE_CONTROL_HEIGHT(gmem.bin_h) |
+                           A4XX_RB_MODE_CONTROL_ENABLE_GMEM);
+         OUT_PKT0(ring, REG_A4XX_RB_RENDER_CONTROL, 1);
+         OUT_RING(ring, 0x8);
+         OUT_PKT0(ring, REG_A4XX_GRAS_SC_CONTROL, 1);
+         OUT_RING(ring, A4XX_GRAS_SC_CONTROL_RENDER_MODE(RB_RENDERING_PASS) |
+                           A4XX_GRAS_SC_CONTROL_MSAA_DISABLE |
+                           A4XX_GRAS_SC_CONTROL_MSAA_SAMPLES(MSAA_ONE) |
+                           A4XX_GRAS_SC_CONTROL_RASTER_MODE(1));
+
+         /* Loads */
+         for (unsigned i = 0; i < g->color_count; i++) {
+            if (g->color[i].view && g->color[i].load == VK_ATTACHMENT_LOAD_OP_LOAD)
+               emit_gmem_restore(cmd, ring, &g->color[i], gmem.bin_w, fb_w,
+                                 fb_h, tile);
+         }
+         if (zs_restore)
+            emit_gmem_restore(cmd, ring, &g->zs, gmem.bin_w, fb_w, fb_h, tile);
+
+         /* Clears, over the render area */
+         emit_gmem_mrts(ring, g->color, g->color_count, gmem.bin_w, true);
+         if (clear_mask || zs_clear)
+            emit_gmem_clear(cmd, ring, fb_w, fb_h, g->area, clear_mask, colors,
+                            zs_clear, g->zs.clear.depthStencil.depth,
+                            g->zs.clear.depthStencil.stencil);
+
+         OUT_PKT0(ring, REG_A4XX_GRAS_SC_CONTROL, 1);
+         OUT_RING(ring, A4XX_GRAS_SC_CONTROL_RENDER_MODE(RB_RENDERING_PASS) |
+                           A4XX_GRAS_SC_CONTROL_MSAA_DISABLE |
+                           A4XX_GRAS_SC_CONTROL_MSAA_SAMPLES(MSAA_ONE) |
+                           A4XX_GRAS_SC_CONTROL_RASTER_MODE(0));
+
+         /* The pass, called from the submit's primary ring */
+         list_for_each_entry(struct fd4vk_cs_chunk, chunk, &g->pass_chunks, link) {
+            if (chunk->ring->cur != chunk->ring->start)
+               fd4vk_cmd_add_ref(cmd, chunk->ring);
+         }
+         ring = fd4vk_cs_reserve(cmd, 4000);
+         if (!ring)
+            goto out;
+
+         /* Stores */
+         OUT_PKT0(ring, REG_A4XX_RB_DEPTH_CONTROL, 1);
+         OUT_RING(ring, A4XX_RB_DEPTH_CONTROL_ZFUNC(FUNC_NEVER));
+         OUT_PKT0(ring, REG_A4XX_RB_STENCIL_CONTROL, 2);
+         OUT_RING(ring, 0);
+         OUT_RING(ring, 0);
+         OUT_PKT0(ring, REG_A4XX_GRAS_SU_MODE_CONTROL, 1);
+         OUT_RING(ring, A4XX_GRAS_SU_MODE_CONTROL_LINEHALFWIDTH(0));
+         OUT_PKT3(ring, CP_WAIT_FOR_IDLE, 1);
+         OUT_RING(ring, 0);
+         OUT_PKT0(ring, REG_A4XX_GRAS_CL_CLIP_CNTL, 1);
+         OUT_RING(ring, 0x80000);
+         OUT_PKT0(ring, REG_A4XX_GRAS_CL_VPORT_XOFFSET_0, 6);
+         OUT_RING(ring, A4XX_GRAS_CL_VPORT_XOFFSET_0(fb_w / 2.0f));
+         OUT_RING(ring, A4XX_GRAS_CL_VPORT_XSCALE_0(fb_w / 2.0f));
+         OUT_RING(ring, A4XX_GRAS_CL_VPORT_YOFFSET_0(fb_h / 2.0f));
+         OUT_RING(ring, A4XX_GRAS_CL_VPORT_YSCALE_0(fb_h / 2.0f));
+         OUT_RING(ring, A4XX_GRAS_CL_VPORT_ZOFFSET_0(0.0f));
+         OUT_RING(ring, A4XX_GRAS_CL_VPORT_ZSCALE_0(1.0f));
+         OUT_PKT0(ring, REG_A4XX_RB_RENDER_CONTROL, 1);
+         OUT_RING(ring, A4XX_RB_RENDER_CONTROL_DISABLE_COLOR_PIPE | 0xa);
+         OUT_PKT0(ring, REG_A4XX_GRAS_SC_CONTROL, 1);
+         OUT_RING(ring, A4XX_GRAS_SC_CONTROL_RENDER_MODE(RB_RESOLVE_PASS) |
+                           A4XX_GRAS_SC_CONTROL_MSAA_DISABLE |
+                           A4XX_GRAS_SC_CONTROL_MSAA_SAMPLES(MSAA_ONE) |
+                           A4XX_GRAS_SC_CONTROL_RASTER_MODE(1));
+         OUT_PKT0(ring, REG_A4XX_PC_PRIM_VTX_CNTL, 1);
+         OUT_RING(ring, A4XX_PC_PRIM_VTX_CNTL_PROVOKING_VTX_LAST);
+         OUT_PKT0(ring, REG_A4XX_GRAS_ALPHA_CONTROL, 1);
+         OUT_RING(ring, 0x00000002);
+         OUT_PKT0(ring, REG_A4XX_GRAS_SC_WINDOW_SCISSOR_BR, 2);
+         OUT_RING(ring, A4XX_GRAS_SC_WINDOW_SCISSOR_BR_X(fb_w - 1) |
+                           A4XX_GRAS_SC_WINDOW_SCISSOR_BR_Y(fb_h - 1));
+         OUT_RING(ring, A4XX_GRAS_SC_WINDOW_SCISSOR_TL_X(0) |
+                           A4XX_GRAS_SC_WINDOW_SCISSOR_TL_Y(0));
+         OUT_PKT0(ring, REG_A4XX_VFD_INDEX_OFFSET, 2);
+         OUT_RING(ring, 0);
+         OUT_RING(ring, 0);
+
+         struct fd4vk_pipeline *clear =
+            fd4vk_pipeline_from_handle(cmd->device->clear_pipeline);
+         emit_program(ring, clear->vs, clear->fs, 0, NULL, false);
+         uint32_t push[FD4VK_MAX_PUSH_CONSTANTS / 4] = { 0 };
+         float *f = (float *)push;
+         f[0] = -1.0f; f[1] = -1.0f; f[2] = 1.0f; f[3] = 1.0f;
+         emit_consts(cmd, ring, SB4_VS_SHADER, NULL, clear, clear->vs, push);
+         emit_immediates(ring, SB4_VS_SHADER, clear->vs);
+         emit_vs_driver_params(ring, clear->vs, 0, 0, false);
+         emit_vertex_bufs(cmd, ring, clear->vs);
+
+         if (zs_store)
+            emit_gmem_resolve(ring, &g->zs);
+         for (unsigned i = 0; i < g->color_count; i++) {
+            if (g->color[i].view &&
+                g->color[i].store == VK_ATTACHMENT_STORE_OP_STORE)
+               emit_gmem_resolve(ring, &g->color[i]);
+         }
+
+         OUT_PKT0(ring, REG_A4XX_GRAS_SC_CONTROL, 1);
+         OUT_RING(ring, A4XX_GRAS_SC_CONTROL_RENDER_MODE(RB_RENDERING_PASS) |
+                           A4XX_GRAS_SC_CONTROL_MSAA_DISABLE |
+                           A4XX_GRAS_SC_CONTROL_MSAA_SAMPLES(MSAA_ONE) |
+                           A4XX_GRAS_SC_CONTROL_RASTER_MODE(0));
+      }
+   }
+
+   /* Let the resolves land before anything else touches RB state */
+   ring = fd4vk_cs_reserve(cmd, 16);
+   if (ring) {
+      OUT_PKT3(ring, CP_EVENT_WRITE, 1);
+      OUT_RING(ring, CACHE_FLUSH);
+      OUT_PKT3(ring, CP_WAIT_FOR_IDLE, 1);
+      OUT_RING(ring, 0);
+   }
+
+out:
+   /* The pass chunks stay alive with the command buffer */
+   list_splicetail(&g->pass_chunks, &cmd->retired_chunks);
+   list_inithead(&g->pass_chunks);
+}
+
+/* vkCmdClearAttachments: clear draws inside the pass */
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t count,
+                          const VkClearAttachment *pAttachments,
+                          uint32_t rectCount, const VkClearRect *pRects)
+{
+   VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+   struct fd4vk_gfx_state *g = &cmd->gfx_state;
+   VkClearColorValue colors[FD4VK_MAX_RTS] = { 0 };
+   uint32_t cmask = 0;
+   VkImageAspectFlags zs = 0;
+   float depth = 0.0f;
+   uint32_t stencil = 0;
+
+   if (!g->rendering || !gfx_meta_get(cmd))
+      return;
+
+   for (uint32_t i = 0; i < count; i++) {
+      const VkClearAttachment *a = &pAttachments[i];
+      if (a->aspectMask & VK_IMAGE_ASPECT_COLOR_BIT) {
+         if (a->colorAttachment < g->color_count) {
+            cmask |= 1 << a->colorAttachment;
+            colors[a->colorAttachment] = a->clearValue.color;
+         }
+      } else {
+         zs |= a->aspectMask & (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT);
+         depth = a->clearValue.depthStencil.depth;
+         stencil = a->clearValue.depthStencil.stencil;
+      }
+   }
+   if (!g->has_depth)
+      zs &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
+   if (!g->has_stencil)
+      zs &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
+
+   uint32_t fb_w = g->area.offset.x + g->area.extent.width;
+   uint32_t fb_h = g->area.offset.y + g->area.extent.height;
+   for (uint32_t r = 0; r < rectCount; r++) {
+      struct fd_ringbuffer *ring = fd4vk_cs_reserve(cmd, 2000);
+      if (!ring)
+         return;
+      emit_gmem_clear(cmd, ring, fb_w, fb_h, pRects[r].rect, cmask, colors, zs,
+                      depth, stencil);
+   }
+}

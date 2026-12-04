@@ -30,7 +30,7 @@ fd4vk_cs_new_chunk(struct fd4vk_cmd_buffer *cmd)
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
    }
 
-   list_addtail(&chunk->link, &cmd->chunks);
+   list_addtail(&chunk->link, cmd->cur_chunks);
    cmd->ring = chunk->ring;
    return VK_SUCCESS;
 }
@@ -49,6 +49,26 @@ fd4vk_cs_reserve(struct fd4vk_cmd_buffer *cmd, uint32_t dwords)
       return NULL;
    }
    return cmd->ring;
+}
+
+/* Call @ring at this point of the command stream; the next commands go to a
+ * new chunk after it. IBs nest only two levels on A4xx (the submit's primary
+ * ring calls the chunks), so a render pass is replayed per tile this way
+ * rather than by an IB from a chunk. */
+void
+fd4vk_cmd_add_ref(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring)
+{
+   struct fd4vk_cs_chunk *chunk =
+      vk_zalloc(&cmd->vk.pool->alloc, sizeof(*chunk), 8,
+                VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+   if (!chunk) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_HOST_MEMORY);
+      return;
+   }
+   chunk->ring = ring;
+   chunk->ref = true;
+   list_addtail(&chunk->link, cmd->cur_chunks);
+   cmd->ring = NULL;
 }
 
 void *
@@ -101,15 +121,26 @@ fd4vk_upload_free(struct fd4vk_cmd_buffer *cmd)
 }
 
 static void
-fd4vk_cs_free(struct fd4vk_cmd_buffer *cmd)
+fd4vk_chunks_free(struct fd4vk_cmd_buffer *cmd, struct list_head *chunks)
 {
-   fd4vk_upload_free(cmd);
-   list_for_each_entry_safe(struct fd4vk_cs_chunk, chunk, &cmd->chunks, link) {
-      fd_ringbuffer_del(chunk->ring);
+   list_for_each_entry_safe(struct fd4vk_cs_chunk, chunk, chunks, link) {
+      if (!chunk->ref)
+         fd_ringbuffer_del(chunk->ring);
       list_del(&chunk->link);
       vk_free(&cmd->vk.pool->alloc, chunk);
    }
+}
+
+static void
+fd4vk_cs_free(struct fd4vk_cmd_buffer *cmd)
+{
+   fd4vk_upload_free(cmd);
+   fd4vk_chunks_free(cmd, &cmd->chunks);
+   fd4vk_chunks_free(cmd, &cmd->gfx_state.pass_chunks);
+   fd4vk_chunks_free(cmd, &cmd->retired_chunks);
    cmd->ring = NULL;
+   cmd->cur_chunks = &cmd->chunks;
+   cmd->gfx_state.rendering = false;
 }
 
 void
@@ -159,6 +190,9 @@ fd4vk_cmd_buffer_create(struct vk_command_pool *pool,
    cmd->device = device;
    list_inithead(&cmd->chunks);
    list_inithead(&cmd->upload_bos);
+   list_inithead(&cmd->gfx_state.pass_chunks);
+   list_inithead(&cmd->retired_chunks);
+   cmd->cur_chunks = &cmd->chunks;
 
    *cmd_buffer_out = &cmd->vk;
    return VK_SUCCESS;
@@ -201,7 +235,13 @@ fd4vk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
    vk_command_buffer_reset(&cmd->vk);
    fd4vk_cs_free(cmd);
    cmd->restored = false;
+   cmd->gfx_restored = false;
    memset(&cmd->compute, 0, sizeof(cmd->compute));
+   memset(&cmd->gfx, 0, sizeof(cmd->gfx));
+   memset(cmd->gfx_state.vb, 0, sizeof(cmd->gfx_state.vb));
+   memset(&cmd->gfx_state.ib, 0, sizeof(cmd->gfx_state.ib));
+   cmd->vk.dynamic_graphics_state.vi = &cmd->gfx_state.vi;
+   cmd->vk.dynamic_graphics_state.ms.sample_locations = &cmd->gfx_state.sl;
    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
    return VK_SUCCESS;
 }
