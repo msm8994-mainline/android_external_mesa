@@ -460,6 +460,7 @@ fd4vk_CreateDevice(VkPhysicalDevice physicalDevice,
    device->dev = pdev->dev;
    vk_device_set_drm_fd(&device->vk, pdev->fd);
    device->vk.command_buffer_ops = &fd4vk_cmd_buffer_ops;
+   simple_mtx_init(&device->meta_lock, mtx_plain);
 
    /* One queue family with one queue */
    const VkDeviceQueueCreateInfo *qci = NULL;
@@ -484,6 +485,7 @@ fd4vk_CreateDevice(VkPhysicalDevice physicalDevice,
    return VK_SUCCESS;
 
 fail_device:
+   simple_mtx_destroy(&device->meta_lock);
    vk_device_finish(&device->vk);
    vk_free(&device->vk.alloc, device);
    return result;
@@ -501,6 +503,8 @@ fd4vk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
       vk_queue_finish(&device->queue.vk);
       fd_pipe_del(device->queue.pipe);
    }
+   fd4vk_meta_finish(device);
+   simple_mtx_destroy(&device->meta_lock);
    vk_device_finish(&device->vk);
    vk_free(&device->vk.alloc, device);
 }

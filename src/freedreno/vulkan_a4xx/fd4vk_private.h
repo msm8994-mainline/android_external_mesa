@@ -22,6 +22,7 @@
 #include "vk_util.h"
 
 #include "util/list.h"
+#include "util/simple_mtx.h"
 
 #include "drm/freedreno_drmif.h"
 #include "drm/freedreno_ringbuffer.h"
@@ -70,6 +71,12 @@ struct fd4vk_device {
    struct fd4vk_physical_device *pdev;
    struct fd_device *dev;
    struct fd4vk_queue queue;
+
+   /* Internal compute pipelines for transfer commands, made on first use */
+   simple_mtx_t meta_lock;
+   VkDescriptorSetLayout meta_set_layout;
+   VkPipelineLayout meta_layout;
+   VkPipeline copy_pipeline;
 };
 
 struct fd4vk_device_memory {
@@ -125,6 +132,8 @@ VkResult fd4vk_queue_submit(struct vk_queue *vk_queue,
 
 struct fd_ringbuffer *fd4vk_cs_reserve(struct fd4vk_cmd_buffer *cmd,
                                        uint32_t dwords);
+
+void fd4vk_meta_finish(struct fd4vk_device *device);
 
 void fd4vk_cmd_buffer_emit_ibs(struct fd4vk_cmd_buffer *cmd,
                                struct fd_ringbuffer *primary);

@@ -25,6 +25,8 @@
 #include "vk_pipeline.h"
 #include "vk_pipeline_layout.h"
 
+#include "fd4vk_copy_spv.h"
+
 /* Descriptor set layouts: uniform and storage buffers */
 
 struct fd4vk_set_binding {
@@ -770,7 +772,7 @@ emit_const_direct(struct fd_ringbuffer *ring, uint32_t vec4, uint32_t dwords,
  * file, as ir3_emit_user_consts() and ir3_emit_ubos() */
 static void
 emit_consts(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
-            struct fd4vk_pipeline *pipeline)
+            struct fd4vk_pipeline *pipeline, const uint32_t *push)
 {
    const struct ir3_shader_variant *v = pipeline->v;
    const struct ir3_const_state *cs = ir3_const_state(v);
@@ -783,8 +785,7 @@ emit_consts(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
                             v->constlen)) {
       uint32_t dwords = MIN2(FD4VK_MAX_PUSH_CONSTANTS / 4,
                              (v->constlen - pipeline->push_base_vec4) * 4);
-      emit_const_direct(ring, pipeline->push_base_vec4, dwords,
-                        cmd->compute.push);
+      emit_const_direct(ring, pipeline->push_base_vec4, dwords, push);
    }
 
    gather_buffers(cmd, pipeline, true, ubos, num_ubos);
@@ -854,16 +855,11 @@ fd4vk_CmdPushConstants2KHR(VkCommandBuffer commandBuffer,
 
 /* As emit_ssbos() in fd4_emit.c */
 static void
-emit_ssbos(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
-           struct fd4vk_pipeline *pipeline)
+emit_ssbos(struct fd_ringbuffer *ring, uint32_t count,
+           const struct fd4vk_descriptor *descs)
 {
-   uint32_t count = pipeline->ssbo_count;
-   struct fd4vk_descriptor descs[64];
-
    if (!count)
       return;
-   count = MIN2(count, ARRAY_SIZE(descs));
-   gather_buffers(cmd, pipeline, false, descs, count);
 
    OUT_PKT3(ring, CP_LOAD_STATE4, 2 + 4 * count);
    OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(0) |
@@ -898,19 +894,17 @@ emit_ssbos(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
    }
 }
 
-VKAPI_ATTR void VKAPI_CALL
-fd4vk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseX,
-                      uint32_t baseY, uint32_t baseZ, uint32_t x, uint32_t y,
-                      uint32_t z)
+#define FD4VK_MAX_SSBOS 64
+
+static void
+emit_dispatch(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline,
+              const struct fd4vk_descriptor *ssbos, const uint32_t *push,
+              uint32_t baseX, uint32_t baseY, uint32_t baseZ, uint32_t x,
+              uint32_t y, uint32_t z)
 {
-   VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
-   struct fd4vk_pipeline *pipeline = cmd->compute.pipeline;
-
-   if (!pipeline || !x || !y || !z)
-      return;
-
+   uint32_t ssbo_count = MIN2(pipeline->ssbo_count, FD4VK_MAX_SSBOS);
    struct fd_ringbuffer *ring = fd4vk_cs_reserve(
-      cmd, 640 + 4 * pipeline->v->imm_state.count + 6 * pipeline->ssbo_count +
+      cmd, 640 + 4 * pipeline->v->imm_state.count + 6 * ssbo_count +
               4 * pipeline->ubo_count + 4 * IR3_MAX_UBO_PUSH_RANGES);
    if (!ring)
       return;
@@ -925,8 +919,8 @@ fd4vk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseX,
    OUT_PKT0(ring, REG_A4XX_TPL1_TP_FS_TEX_COUNT, 1);
    OUT_RING(ring, A4XX_TPL1_TP_FS_TEX_COUNT_CS(0));
 
-   emit_ssbos(cmd, ring, pipeline);
-   emit_consts(cmd, ring, pipeline);
+   emit_ssbos(ring, ssbo_count, ssbos);
+   emit_consts(cmd, ring, pipeline, push);
    emit_immediates(ring, pipeline->v);
 
    const uint32_t *ls = pipeline->local_size;
@@ -947,4 +941,151 @@ fd4vk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseX,
    OUT_RING(ring, CP_EXEC_CS_1_NGROUPS_X(x));
    OUT_RING(ring, CP_EXEC_CS_2_NGROUPS_Y(y));
    OUT_RING(ring, CP_EXEC_CS_3_NGROUPS_Z(z));
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseX,
+                      uint32_t baseY, uint32_t baseZ, uint32_t x, uint32_t y,
+                      uint32_t z)
+{
+   VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+   struct fd4vk_pipeline *pipeline = cmd->compute.pipeline;
+   struct fd4vk_descriptor ssbos[FD4VK_MAX_SSBOS];
+
+   if (!pipeline || !x || !y || !z)
+      return;
+
+   gather_buffers(cmd, pipeline, false, ssbos,
+                  MIN2(pipeline->ssbo_count, FD4VK_MAX_SSBOS));
+   emit_dispatch(cmd, pipeline, ssbos, cmd->compute.push, baseX, baseY, baseZ,
+                 x, y, z);
+}
+
+/* Internal pipelines */
+
+static VkResult
+meta_init_locked(struct fd4vk_device *device)
+{
+   VkDevice _device = fd4vk_device_to_handle(device);
+   VkResult result;
+
+   if (device->copy_pipeline)
+      return VK_SUCCESS;
+
+   const VkDescriptorSetLayoutBinding bindings[2] = {
+      { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT },
+      { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT },
+   };
+   const VkDescriptorSetLayoutCreateInfo dslci = {
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .bindingCount = 2,
+      .pBindings = bindings,
+   };
+   result = fd4vk_CreateDescriptorSetLayout(_device, &dslci, NULL,
+                                            &device->meta_set_layout);
+   if (result != VK_SUCCESS)
+      return result;
+
+   const VkPushConstantRange range = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 16 };
+   const VkPipelineLayoutCreateInfo plci = {
+      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+      .setLayoutCount = 1,
+      .pSetLayouts = &device->meta_set_layout,
+      .pushConstantRangeCount = 1,
+      .pPushConstantRanges = &range,
+   };
+   result = device->vk.dispatch_table.CreatePipelineLayout(
+      _device, &plci, NULL, &device->meta_layout);
+   if (result != VK_SUCCESS)
+      return result;
+
+   const VkShaderModuleCreateInfo smci = {
+      .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+      .codeSize = sizeof(fd4vk_copy_spv),
+      .pCode = fd4vk_copy_spv,
+   };
+   const VkComputePipelineCreateInfo cpci = {
+      .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+      .stage = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+         .pNext = &smci,
+         .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+         .pName = "main",
+      },
+      .layout = device->meta_layout,
+   };
+   return fd4vk_CreateComputePipelines(_device, VK_NULL_HANDLE, 1, &cpci, NULL,
+                                       &device->copy_pipeline);
+}
+
+static struct fd4vk_pipeline *
+meta_copy_pipeline(struct fd4vk_device *device)
+{
+   simple_mtx_lock(&device->meta_lock);
+   VkResult result = meta_init_locked(device);
+   simple_mtx_unlock(&device->meta_lock);
+   return result == VK_SUCCESS ? fd4vk_pipeline_from_handle(device->copy_pipeline)
+                               : NULL;
+}
+
+void
+fd4vk_meta_finish(struct fd4vk_device *device)
+{
+   VkDevice _device = fd4vk_device_to_handle(device);
+
+   fd4vk_DestroyPipeline(_device, device->copy_pipeline, NULL);
+   if (device->meta_layout)
+      device->vk.dispatch_table.DestroyPipelineLayout(_device,
+                                                      device->meta_layout, NULL);
+   if (device->meta_set_layout)
+      vk_descriptor_set_layout_unref(
+         &device->vk, vk_descriptor_set_layout_from_handle(device->meta_set_layout));
+}
+
+/* Copy @size bytes between buffer objects with the copy shader */
+static void
+meta_copy(struct fd4vk_cmd_buffer *cmd, struct fd_bo *src_bo, uint64_t src,
+          struct fd_bo *dst_bo, uint64_t dst, uint64_t size)
+{
+   struct fd4vk_pipeline *pipeline = meta_copy_pipeline(cmd->device);
+   /* Dwords per dispatch: 65535 groups of 64 */
+   const uint64_t chunk = 65535ull * 64 * 4;
+
+   if (!pipeline) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return;
+   }
+
+   while (size) {
+      uint32_t n = MIN2(size, chunk);
+      uint32_t src_rem = src & 63, dst_rem = dst & 63;
+      struct fd4vk_descriptor ssbos[2] = {
+         { src_bo, src - src_rem, align(src_rem + n, 4) + 4 },
+         { dst_bo, dst - dst_rem, align(dst_rem + n, 4) + 4 },
+      };
+      uint32_t push[4] = { src_rem, dst_rem, n, 0 };
+      uint32_t dwords = DIV_ROUND_UP(dst_rem + n, 4) - dst_rem / 4;
+
+      emit_dispatch(cmd, pipeline, ssbos, push, 0, 0, 0,
+                    DIV_ROUND_UP(dwords, 64), 1, 1);
+
+      src += n;
+      dst += n;
+      size -= n;
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
+                     const VkCopyBufferInfo2 *pInfo)
+{
+   VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(fd4vk_buffer, src, pInfo->srcBuffer);
+   VK_FROM_HANDLE(fd4vk_buffer, dst, pInfo->dstBuffer);
+
+   for (uint32_t i = 0; i < pInfo->regionCount; i++) {
+      const VkBufferCopy2 *r = &pInfo->pRegions[i];
+      meta_copy(cmd, src->mem->bo, src->offset + r->srcOffset, dst->mem->bo,
+                dst->offset + r->dstOffset, r->size);
+   }
 }
