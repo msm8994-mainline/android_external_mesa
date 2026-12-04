@@ -17,7 +17,7 @@ fd4vk_entrypoints = custom_target(
 
 libvulkan_freedreno_a4xx = shared_library(
   'vulkan_freedreno_a4xx',
-  [files('fd4vk_cmd.c', 'fd4vk_compute.c', 'fd4vk_device.c', 'fd4vk_image.c',
+  [files('fd4vk_cmd.c', 'fd4vk_compute.c', 'fd4vk_device.c', 'fd4vk_image.c', 'fd4vk_query.c',
          '../../gallium/drivers/freedreno/a4xx/fd4_format.c'),
    fd4vk_entrypoints, freedreno_xml_header_files],
   include_directories : [inc_include, inc_src, inc_freedreno, inc_gallium,

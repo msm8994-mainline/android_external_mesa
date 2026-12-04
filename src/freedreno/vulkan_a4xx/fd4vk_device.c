@@ -130,6 +130,12 @@ fd4vk_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_external_semaphore = true,
       .KHR_external_semaphore_fd = true,
       .KHR_synchronization2 = true,
+      .KHR_external_memory = true,
+      .KHR_external_memory_fd = true,
+      .EXT_external_memory_dma_buf = true,
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+      .ANDROID_native_buffer = true,
+#endif
    };
 }
 
@@ -525,8 +531,21 @@ fd4vk_AllocateMemory(VkDevice _device,
    if (!mem)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   mem->bo = fd_bo_new(device->dev, MAX2(pAllocateInfo->allocationSize, 4096),
-                       FD_BO_HINT_BUFFER, "vk memory");
+   const VkImportMemoryFdInfoKHR *import =
+      vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
+   if (import && import->handleType) {
+      mem->bo = fd_bo_from_dmabuf(device->dev, import->fd);
+      if (mem->bo) {
+         close(import->fd);
+      } else {
+         vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
+         return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+      }
+   } else {
+      mem->bo = fd_bo_new(device->dev,
+                          MAX2(pAllocateInfo->allocationSize, 4096),
+                          FD_BO_HINT_BUFFER, "vk memory");
+   }
    if (!mem->bo) {
       vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
@@ -534,6 +553,14 @@ fd4vk_AllocateMemory(VkDevice _device,
 
    *pMem = fd4vk_device_memory_to_handle(mem);
    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_GetDeviceMemoryCommitment(VkDevice device, VkDeviceMemory memory,
+                                VkDeviceSize *pCommittedMemoryInBytes)
+{
+   VK_FROM_HANDLE(fd4vk_device_memory, mem, memory);
+   *pCommittedMemoryInBytes = mem->vk.size;
 }
 
 VKAPI_ATTR void VKAPI_CALL

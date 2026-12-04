@@ -12,6 +12,8 @@
 #include "util/format/u_format.h"
 #include "util/half_float.h"
 #include "util/u_math.h"
+#include "drm-uapi/drm_fourcc.h"
+#include "vk_android.h"
 #include "vk_format.h"
 #include "vk_sampler.h"
 
@@ -308,6 +310,34 @@ fd4vk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
    fd4vk_image_layout(image);
+
+   /* Gralloc buffers: their pitch, then their memory */
+   if (vk_image_is_android_native_buffer(&image->vk)) {
+      VkImageDrmFormatModifierExplicitCreateInfoEXT eci;
+      VkSubresourceLayout planes[1];
+      VkResult result = vk_android_get_anb_layout(pCreateInfo, &eci, planes, 1);
+      if (result == VK_SUCCESS &&
+          eci.drmFormatModifier != DRM_FORMAT_MOD_LINEAR)
+         result = VK_ERROR_FORMAT_NOT_SUPPORTED;
+      if (result == VK_SUCCESS) {
+         image->layout.pitch0 = planes[0].rowPitch;
+         /* 32-byte aligned, as the RB pitch fields need */
+         image->layout.pitchalign = 5;
+         image->layout.slices[0].offset = planes[0].offset;
+         image->layout.slices[0].size0 =
+            planes[0].rowPitch * util_format_get_nblocksy(image->layout.format,
+                                                          image->vk.extent.height);
+         image->layout.size = planes[0].offset + image->layout.slices[0].size0;
+         image->layout.layer_size = align64(image->layout.size, 4096);
+         result = vk_android_import_anb(&device->vk, pCreateInfo, pAllocator,
+                                        &image->vk);
+      }
+      if (result != VK_SUCCESS) {
+         vk_image_destroy(&device->vk, pAllocator, &image->vk);
+         return vk_error(device, result);
+      }
+   }
+
    *pImage = fd4vk_image_to_handle(image);
    return VK_SUCCESS;
 }

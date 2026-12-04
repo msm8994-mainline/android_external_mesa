@@ -1407,12 +1407,13 @@ emit_images(struct fd_ringbuffer *ring, enum a4xx_state_block texsb,
 }
 
 static void
-emit_dispatch(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline,
-              const struct fd4vk_desc_state *ds,
-              const struct fd4vk_descriptor *ssbos,
-              const struct fd4vk_bound *bound, const uint32_t *push,
-              uint32_t baseX, uint32_t baseY, uint32_t baseZ, uint32_t x,
-              uint32_t y, uint32_t z)
+emit_dispatch_full(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline,
+                   const struct fd4vk_desc_state *ds,
+                   const struct fd4vk_descriptor *ssbos,
+                   const struct fd4vk_bound *bound, const uint32_t *push,
+                   uint32_t baseX, uint32_t baseY, uint32_t baseZ, uint32_t x,
+                   uint32_t y, uint32_t z, struct fd_bo *ind_bo,
+                   uint64_t ind_offset)
 {
    static const struct fd4vk_bound no_textures;
    if (!bound)
@@ -1463,11 +1464,57 @@ emit_dispatch(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline,
    OUT_RING(ring, A4XX_HLSQ_CL_NDRANGE_5_SIZE_Z(ls[2] * z));
    OUT_RING(ring, ls[2] * baseZ);
 
+   if (ind_bo) {
+      OUT_PKT3(ring, CP_EVENT_WRITE, 1);
+      OUT_RING(ring, CACHE_FLUSH);
+      OUT_PKT3(ring, CP_WAIT_FOR_IDLE, 1);
+      OUT_RING(ring, 0);
+      OUT_PKT3(ring, CP_EXEC_CS_INDIRECT, 3);
+      OUT_RING(ring, 0x00000000);
+      OUT_RELOC(ring, ind_bo, ind_offset, 0, 0);
+      OUT_RING(ring, A4XX_CP_EXEC_CS_INDIRECT_2_LOCALSIZEX(ls[0] - 1) |
+                        A4XX_CP_EXEC_CS_INDIRECT_2_LOCALSIZEY(ls[1] - 1) |
+                        A4XX_CP_EXEC_CS_INDIRECT_2_LOCALSIZEZ(ls[2] - 1));
+      return;
+   }
+
    OUT_PKT3(ring, CP_EXEC_CS, 4);
    OUT_RING(ring, 0x00000000);
    OUT_RING(ring, CP_EXEC_CS_1_NGROUPS_X(x));
    OUT_RING(ring, CP_EXEC_CS_2_NGROUPS_Y(y));
    OUT_RING(ring, CP_EXEC_CS_3_NGROUPS_Z(z));
+}
+
+static void
+emit_dispatch(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline,
+              const struct fd4vk_desc_state *ds,
+              const struct fd4vk_descriptor *ssbos,
+              const struct fd4vk_bound *bound, const uint32_t *push,
+              uint32_t baseX, uint32_t baseY, uint32_t baseZ, uint32_t x,
+              uint32_t y, uint32_t z)
+{
+   emit_dispatch_full(cmd, pipeline, ds, ssbos, bound, push, baseX, baseY,
+                      baseZ, x, y, z, NULL, 0);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_CmdDispatchIndirect(VkCommandBuffer commandBuffer, VkBuffer _buffer,
+                          VkDeviceSize offset)
+{
+   VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(fd4vk_buffer, buffer, _buffer);
+   struct fd4vk_pipeline *pipeline = cmd->compute.pipeline;
+   struct fd4vk_descriptor ssbos[FD4VK_MAX_SSBOS];
+   struct fd4vk_bound bound;
+
+   if (!pipeline)
+      return;
+   gather_buffers(&cmd->compute, pipeline, false, ssbos,
+                  MIN2(pipeline->ssbo_count, FD4VK_MAX_SSBOS));
+   gather_textures(&cmd->compute, pipeline, &bound);
+   emit_dispatch_full(cmd, pipeline, &cmd->compute, ssbos, &bound, cmd->push,
+                      0, 0, 0, 1, 1, 1, buffer->mem->bo,
+                      buffer->offset + offset);
 }
 
 VKAPI_ATTR void VKAPI_CALL
