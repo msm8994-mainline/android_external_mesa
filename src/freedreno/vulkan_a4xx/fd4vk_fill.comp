@@ -1,0 +1,37 @@
+#version 450
+/* Clears: repeat a cpp-byte pattern over rows, writing only the bits of
+ * mask (e.g. depth but not stencil). x is a dword of a row, y the row, z
+ * the layer.
+ */
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 1) buffer D { uint d[]; };
+layout(push_constant) uniform P {
+	uint dst_byte; uint row_bytes; uint dst_pitch; uint dst_layer; uint cpp;
+	uvec4 pattern; uvec4 pmask;
+};
+
+uint pick(uvec4 v, uint byte)
+{
+	return (v[byte / 4u] >> ((byte & 3u) * 8u)) & 0xffu;
+}
+
+void main()
+{
+	uvec3 g = gl_GlobalInvocationID;
+	uint dbase = dst_byte + g.y * dst_pitch + g.z * dst_layer;
+	uint k = dbase / 4u + g.x;
+	uint end = dbase + row_bytes;
+	if (k * 4u >= end)
+		return;
+
+	uint value = 0u, mask = 0u;
+	for (uint j = 0u; j < 4u; j++) {
+		uint pos = k * 4u + j;
+		if (pos < dbase || pos >= end)
+			continue;
+		uint p = (pos - dbase) % cpp;
+		value |= pick(pattern, p) << (j * 8u);
+		mask |= pick(pmask, p) << (j * 8u);
+	}
+	d[k] = mask == 0xffffffffu ? value : (d[k] & ~mask) | (value & mask);
+}

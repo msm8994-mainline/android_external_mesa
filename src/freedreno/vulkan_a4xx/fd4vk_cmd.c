@@ -51,9 +51,59 @@ fd4vk_cs_reserve(struct fd4vk_cmd_buffer *cmd, uint32_t dwords)
    return cmd->ring;
 }
 
+void *
+fd4vk_cmd_upload(struct fd4vk_cmd_buffer *cmd, uint32_t size, uint32_t align,
+                 struct fd_bo **bo, uint32_t *offset)
+{
+   uint32_t start = ALIGN_POT(cmd->upload_offset, align);
+
+   if (!cmd->upload_bo || start + size > cmd->upload_size) {
+      uint32_t bo_size = MAX2(64 * 1024, ALIGN_POT(size, 4096));
+      struct fd4vk_upload_bo *ubo =
+         vk_zalloc(&cmd->vk.pool->alloc, sizeof(*ubo), 8,
+                   VK_SYSTEM_ALLOCATION_SCOPE_OBJECT);
+      if (!ubo)
+         goto fail;
+      ubo->bo = fd_bo_new(cmd->device->dev, bo_size, 0, "vk upload");
+      if (!ubo->bo) {
+         vk_free(&cmd->vk.pool->alloc, ubo);
+         goto fail;
+      }
+      list_addtail(&ubo->link, &cmd->upload_bos);
+      cmd->upload_bo = ubo->bo;
+      cmd->upload_map = fd_bo_map(ubo->bo);
+      cmd->upload_size = bo_size;
+      start = 0;
+   }
+
+   *bo = cmd->upload_bo;
+   *offset = start;
+   cmd->upload_offset = start + size;
+   return cmd->upload_map + start;
+
+fail:
+   vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+   return NULL;
+}
+
+static void
+fd4vk_upload_free(struct fd4vk_cmd_buffer *cmd)
+{
+   list_for_each_entry_safe(struct fd4vk_upload_bo, ubo, &cmd->upload_bos,
+                            link) {
+      fd_bo_del(ubo->bo);
+      list_del(&ubo->link);
+      vk_free(&cmd->vk.pool->alloc, ubo);
+   }
+   cmd->upload_bo = NULL;
+   cmd->upload_map = NULL;
+   cmd->upload_offset = cmd->upload_size = 0;
+}
+
 static void
 fd4vk_cs_free(struct fd4vk_cmd_buffer *cmd)
 {
+   fd4vk_upload_free(cmd);
    list_for_each_entry_safe(struct fd4vk_cs_chunk, chunk, &cmd->chunks, link) {
       fd_ringbuffer_del(chunk->ring);
       list_del(&chunk->link);
@@ -108,6 +158,7 @@ fd4vk_cmd_buffer_create(struct vk_command_pool *pool,
 
    cmd->device = device;
    list_inithead(&cmd->chunks);
+   list_inithead(&cmd->upload_bos);
 
    *cmd_buffer_out = &cmd->vk;
    return VK_SUCCESS;
@@ -272,10 +323,16 @@ fd4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          return vk_queue_set_lost(&queue->vk, "submit failed");
 
       util_queue_fence_wait(&fence->ready);
-      if (fence->fence_fd >= 0)
-         fence_fd = dup(fence->fence_fd);
+      if (fence->fence_fd >= 0) {
+         if (queue->last_fence_fd >= 0)
+            close(queue->last_fence_fd);
+         queue->last_fence_fd = dup(fence->fence_fd);
+      }
       fd_fence_del(fence);
    }
+
+   if (queue->last_fence_fd >= 0)
+      fence_fd = dup(queue->last_fence_fd);
 
    for (uint32_t i = 0; i < submit->signal_count; i++) {
       struct vk_sync *sync = submit->signals[i].sync;

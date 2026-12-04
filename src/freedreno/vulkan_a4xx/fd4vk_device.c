@@ -400,26 +400,6 @@ fd4vk_GetPhysicalDeviceMemoryProperties2(
 }
 
 VKAPI_ATTR void VKAPI_CALL
-fd4vk_GetPhysicalDeviceFormatProperties2(VkPhysicalDevice physicalDevice,
-                                         VkFormat format,
-                                         VkFormatProperties2 *pFormatProperties)
-{
-   /* No images, texel buffers or vertex formats yet */
-   pFormatProperties->formatProperties = (VkFormatProperties) { 0 };
-}
-
-VKAPI_ATTR VkResult VKAPI_CALL
-fd4vk_GetPhysicalDeviceImageFormatProperties2(
-   VkPhysicalDevice physicalDevice,
-   const VkPhysicalDeviceImageFormatInfo2 *pImageFormatInfo,
-   VkImageFormatProperties2 *pImageFormatProperties)
-{
-   pImageFormatProperties->imageFormatProperties =
-      (VkImageFormatProperties) { 0 };
-   return VK_ERROR_FORMAT_NOT_SUPPORTED;
-}
-
-VKAPI_ATTR void VKAPI_CALL
 fd4vk_GetPhysicalDeviceSparseImageFormatProperties2(
    VkPhysicalDevice physicalDevice,
    const VkPhysicalDeviceSparseImageFormatInfo2 *pFormatInfo,
@@ -472,6 +452,7 @@ fd4vk_CreateDevice(VkPhysicalDevice physicalDevice,
       if (result != VK_SUCCESS)
          goto fail_device;
 
+      device->queue.last_fence_fd = -1;
       device->queue.pipe = fd_pipe_new(device->dev, FD_PIPE_3D);
       if (!device->queue.pipe) {
          vk_queue_finish(&device->queue.vk);
@@ -502,6 +483,8 @@ fd4vk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    if (device->queue.pipe) {
       vk_queue_finish(&device->queue.vk);
       fd_pipe_del(device->queue.pipe);
+      if (device->queue.last_fence_fd >= 0)
+         close(device->queue.last_fence_fd);
    }
    fd4vk_meta_finish(device);
    simple_mtx_destroy(&device->meta_lock);

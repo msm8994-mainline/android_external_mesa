@@ -9,6 +9,7 @@
 
 #include "fd4vk_private.h"
 
+#include "util/format/u_format.h"
 #include "util/half_float.h"
 #include "util/u_math.h"
 
@@ -22,10 +23,14 @@
 #include "nir/nir_builder.h"
 #include "spirv/nir_spirv.h"
 #include "vk_descriptor_set_layout.h"
+#include "vk_format.h"
 #include "vk_pipeline.h"
 #include "vk_pipeline_layout.h"
 
 #include "fd4vk_copy_spv.h"
+#include "fd4vk_fill_spv.h"
+
+#include "a4xx/fd4_format.h"
 
 /* Descriptor set layouts: uniform and storage buffers */
 
@@ -33,6 +38,7 @@ struct fd4vk_set_binding {
    VkDescriptorType type;
    uint32_t count;
    uint32_t first; /* index of its first descriptor in the set */
+   struct fd4vk_sampler **immutable; /* or NULL */
 };
 
 struct fd4vk_set_layout {
@@ -46,6 +52,9 @@ struct fd4vk_descriptor {
    struct fd_bo *bo;
    uint32_t offset;
    uint32_t range;
+   struct fd4vk_image_view *iview;
+   struct fd4vk_buffer_view *bview;
+   struct fd4vk_sampler *sampler;
 };
 
 struct fd4vk_descriptor_set {
@@ -73,6 +82,12 @@ struct fd4vk_pipeline {
    /* UBO index of each (set, binding), likewise */
    uint32_t ubo_base[MESA_VK_MAX_DESCRIPTOR_SETS][32];
    uint32_t ubo_count;
+   /* Texture, sampler and storage image indices, likewise */
+   uint32_t tex_base[MESA_VK_MAX_DESCRIPTOR_SETS][32];
+   uint32_t samp_base[MESA_VK_MAX_DESCRIPTOR_SETS][32];
+   uint32_t img_base[MESA_VK_MAX_DESCRIPTOR_SETS][32];
+   uint32_t tex_count, samp_count, img_count;
+   bool uses_tg4;
    uint32_t set_count;
    /* First const register (vec4) of the push constants */
    uint32_t push_base_vec4;
@@ -103,6 +118,29 @@ fd4vk_is_ubo(VkDescriptorType type)
 }
 
 static bool
+fd4vk_is_texture(VkDescriptorType type)
+{
+   return type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE ||
+          type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+          type == VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER ||
+          type == VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT;
+}
+
+static bool
+fd4vk_is_sampler(VkDescriptorType type)
+{
+   return type == VK_DESCRIPTOR_TYPE_SAMPLER ||
+          type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+}
+
+static bool
+fd4vk_is_image(VkDescriptorType type)
+{
+   return type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE ||
+          type == VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER;
+}
+
+static bool
 fd4vk_is_dynamic(VkDescriptorType type)
 {
    return type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
@@ -123,17 +161,33 @@ fd4vk_CreateDescriptorSetLayout(VkDevice _device,
    if (n > 32)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   uint32_t immutable_count = 0;
+   for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
+      const VkDescriptorSetLayoutBinding *b = &pCreateInfo->pBindings[i];
+      if (fd4vk_is_sampler(b->descriptorType) && b->pImmutableSamplers)
+         immutable_count += b->descriptorCount;
+   }
+
+   size_t size = sizeof(struct fd4vk_set_layout) +
+                 n * sizeof(struct fd4vk_set_binding);
    struct fd4vk_set_layout *layout = vk_descriptor_set_layout_zalloc(
-      &device->vk, sizeof(*layout) + n * sizeof(layout->bindings[0]),
+      &device->vk, size + immutable_count * sizeof(struct fd4vk_sampler *),
       pCreateInfo);
    if (!layout)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   struct fd4vk_sampler **immutable =
+      (struct fd4vk_sampler **)((uint8_t *)layout + size);
    layout->binding_count = n;
    for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
       const VkDescriptorSetLayoutBinding *b = &pCreateInfo->pBindings[i];
       layout->bindings[b->binding].type = b->descriptorType;
       layout->bindings[b->binding].count = b->descriptorCount;
+      if (fd4vk_is_sampler(b->descriptorType) && b->pImmutableSamplers) {
+         layout->bindings[b->binding].immutable = immutable;
+         for (uint32_t j = 0; j < b->descriptorCount; j++)
+            *immutable++ = fd4vk_sampler_from_handle(b->pImmutableSamplers[j]);
+      }
    }
    for (uint32_t i = 0; i < n; i++) {
       layout->bindings[i].first = layout->descriptor_count;
@@ -151,8 +205,8 @@ fd4vk_GetDescriptorSetLayoutSupport(VkDevice _device,
 {
    bool ok = true;
    for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++)
-      ok &= (fd4vk_is_ssbo(pCreateInfo->pBindings[i].descriptorType) ||
-             fd4vk_is_ubo(pCreateInfo->pBindings[i].descriptorType)) &&
+      ok &= pCreateInfo->pBindings[i].descriptorType !=
+               VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK &&
             pCreateInfo->pBindings[i].binding < 32;
    pSupport->supported = ok;
 }
@@ -232,6 +286,11 @@ fd4vk_AllocateDescriptorSets(VkDevice _device,
       }
       set->layout = layout;
       vk_descriptor_set_layout_ref(&layout->vk);
+      for (uint32_t b = 0; b < layout->binding_count; b++) {
+         const struct fd4vk_set_binding *sb = &layout->bindings[b];
+         for (uint32_t e = 0; sb->immutable && e < sb->count; e++)
+            set->descs[sb->first + e].sampler = sb->immutable[e];
+      }
       list_addtail(&set->link, &pool->sets);
       pDescriptorSets[i] = fd4vk_descriptor_set_to_handle(set);
    }
@@ -269,20 +328,43 @@ fd4vk_UpdateDescriptorSets(VkDevice _device, uint32_t writeCount,
             elem -= set->layout->bindings[binding].count;
             binding++;
          }
-         if (!fd4vk_is_ssbo(w->descriptorType) &&
-             !fd4vk_is_ubo(w->descriptorType)) {
-            elem++;
-            continue;
-         }
+         const struct fd4vk_set_binding *sb = &set->layout->bindings[binding];
+         struct fd4vk_descriptor *d = &set->descs[sb->first + elem];
 
-         const VkDescriptorBufferInfo *bi = &w->pBufferInfo[j];
-         VK_FROM_HANDLE(fd4vk_buffer, buffer, bi->buffer);
-         struct fd4vk_descriptor *d =
-            &set->descs[set->layout->bindings[binding].first + elem];
-         d->bo = buffer ? buffer->mem->bo : NULL;
-         d->offset = buffer ? buffer->offset + bi->offset : 0;
-         d->range = buffer ? vk_buffer_range(&buffer->vk, bi->offset,
-                                             bi->range) : 0;
+         switch (w->descriptorType) {
+         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+         case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER:
+         case VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC: {
+            const VkDescriptorBufferInfo *bi = &w->pBufferInfo[j];
+            VK_FROM_HANDLE(fd4vk_buffer, buffer, bi->buffer);
+            d->bo = buffer ? buffer->mem->bo : NULL;
+            d->offset = buffer ? buffer->offset + bi->offset : 0;
+            d->range = buffer ? vk_buffer_range(&buffer->vk, bi->offset,
+                                                bi->range) : 0;
+            break;
+         }
+         case VK_DESCRIPTOR_TYPE_SAMPLER:
+            if (!sb->immutable)
+               d->sampler = fd4vk_sampler_from_handle(w->pImageInfo[j].sampler);
+            break;
+         case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+            if (!sb->immutable)
+               d->sampler = fd4vk_sampler_from_handle(w->pImageInfo[j].sampler);
+            d->iview = fd4vk_image_view_from_handle(w->pImageInfo[j].imageView);
+            break;
+         case VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE:
+         case VK_DESCRIPTOR_TYPE_STORAGE_IMAGE:
+         case VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT:
+            d->iview = fd4vk_image_view_from_handle(w->pImageInfo[j].imageView);
+            break;
+         case VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER:
+         case VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER:
+            d->bview = fd4vk_buffer_view_from_handle(w->pTexelBufferView[j]);
+            break;
+         default:
+            break;
+         }
          elem++;
       }
    }
@@ -305,6 +387,91 @@ fd4vk_UpdateDescriptorSets(VkDevice _device, uint32_t writeCount,
 struct lower_desc_state {
    struct fd4vk_pipeline *pipeline;
 };
+
+/* Texture and sampler derefs -> flat indices (+ offsets when indirect) */
+static nir_def *
+deref_index(nir_builder *b, nir_deref_instr *deref, const uint32_t (*base)[32],
+            uint32_t *index)
+{
+   nir_def *offset = NULL;
+
+   if (deref->deref_type == nir_deref_type_array) {
+      if (nir_src_is_const(deref->arr.index))
+         *index += nir_src_as_uint(deref->arr.index);
+      else
+         offset = deref->arr.index.ssa;
+      deref = nir_deref_instr_parent(deref);
+   }
+   nir_variable *var = nir_deref_instr_get_variable(deref);
+   *index += base[var->data.descriptor_set][var->data.binding];
+   return offset;
+}
+
+static bool
+lower_tex_deref(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   struct fd4vk_pipeline *pipeline = data;
+   bool progress = false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+
+   int idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+   if (idx >= 0) {
+      uint32_t index = 0;
+      nir_def *offset = deref_index(
+         b, nir_src_as_deref(tex->src[idx].src), pipeline->tex_base, &index);
+      nir_tex_instr_remove_src(tex, idx);
+      tex->texture_index = index;
+      if (offset)
+         nir_tex_instr_add_src(tex, nir_tex_src_texture_offset, offset);
+      progress = true;
+   }
+
+   idx = nir_tex_instr_src_index(tex, nir_tex_src_sampler_deref);
+   if (idx >= 0) {
+      uint32_t index = 0;
+      nir_def *offset = deref_index(
+         b, nir_src_as_deref(tex->src[idx].src), pipeline->samp_base, &index);
+      nir_tex_instr_remove_src(tex, idx);
+      tex->sampler_index = index;
+      if (offset)
+         nir_tex_instr_add_src(tex, nir_tex_src_sampler_offset, offset);
+      progress = true;
+   }
+
+   if (tex->op == nir_texop_tg4)
+      pipeline->uses_tg4 = true;
+
+   return progress;
+}
+
+static bool
+lower_image_deref(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct fd4vk_pipeline *pipeline = data;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_image_deref_load:
+   case nir_intrinsic_image_deref_store:
+   case nir_intrinsic_image_deref_atomic:
+   case nir_intrinsic_image_deref_atomic_swap:
+   case nir_intrinsic_image_deref_size:
+   case nir_intrinsic_image_deref_samples:
+      break;
+   default:
+      return false;
+   }
+
+   b->cursor = nir_before_instr(&intr->instr);
+   uint32_t index = 0;
+   nir_def *offset = deref_index(b, nir_src_as_deref(intr->src[0]),
+                                 pipeline->img_base, &index);
+   nir_def *def = nir_imm_int(b, index);
+   if (offset)
+      def = nir_iadd(b, def, offset);
+   nir_rewrite_image_intrinsic(intr, def, false);
+   return true;
+}
 
 /* vulkan_resource_index(set, binding, index) -> vec2(SSBO slot, 0) */
 static bool
@@ -369,6 +536,21 @@ lower_push_constant(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* Put a variant's binary in a buffer object (v->bo), once */
+static bool
+fd4vk_variant_upload(struct fd4vk_device *device, struct ir3_shader_variant *v)
+{
+   if (v->bo)
+      return true;
+   struct fd_bo *bo = fd_bo_new(device->dev, v->info.size, FD_BO_GPUREADONLY,
+                                "vk shader");
+   if (!bo)
+      return false;
+   memcpy(fd_bo_map(bo), v->bin, v->info.size);
+   v->bo = bo;
+   return true;
+}
+
 static void
 shared_var_info(const struct glsl_type *type, unsigned *size, unsigned *align)
 {
@@ -406,7 +588,7 @@ fd4vk_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
       }
 
       /* SSBO slots and UBO indices: the buffers of each set in order */
-      uint32_t slot = 0, ubo = 0;
+      uint32_t slot = 0, ubo = 0, tex = 0, samp = 0, img = 0;
       pipeline->set_count = layout->set_count;
       for (uint32_t s = 0; s < layout->set_count; s++) {
          struct fd4vk_set_layout *sl = container_of(
@@ -414,16 +596,30 @@ fd4vk_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
          if (!layout->set_layouts[s])
             continue;
          for (uint32_t b = 0; b < sl->binding_count; b++) {
+            VkDescriptorType type = sl->bindings[b].type;
+            uint32_t count = sl->bindings[b].count;
             pipeline->slot_base[s][b] = slot;
             pipeline->ubo_base[s][b] = ubo;
-            if (fd4vk_is_ssbo(sl->bindings[b].type))
-               slot += sl->bindings[b].count;
-            else if (fd4vk_is_ubo(sl->bindings[b].type))
-               ubo += sl->bindings[b].count;
+            pipeline->tex_base[s][b] = tex;
+            pipeline->samp_base[s][b] = samp;
+            pipeline->img_base[s][b] = img;
+            if (fd4vk_is_ssbo(type))
+               slot += count;
+            else if (fd4vk_is_ubo(type))
+               ubo += count;
+            if (fd4vk_is_texture(type))
+               tex += count;
+            if (fd4vk_is_sampler(type))
+               samp += count;
+            if (fd4vk_is_image(type))
+               img += count;
          }
       }
       pipeline->ssbo_count = slot;
       pipeline->ubo_count = ubo;
+      pipeline->tex_count = tex;
+      pipeline->samp_count = samp;
+      pipeline->img_count = img;
 
       uint32_t push_size = 0;
       for (uint32_t r = 0; r < layout->push_range_count; r++)
@@ -478,7 +674,16 @@ fd4vk_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
                nir_address_format_32bit_offset);
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_push_constant,
                nir_metadata_control_flow, pipeline);
+      NIR_PASS(_, nir, nir_shader_tex_pass, lower_tex_deref,
+               nir_metadata_control_flow, pipeline);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_image_deref,
+               nir_metadata_control_flow, pipeline);
+      NIR_PASS(_, nir, nir_remove_dead_variables,
+               nir_var_uniform | nir_var_image, NULL);
       nir->info.num_ubos = pipeline->ubo_count;
+      nir->info.num_ssbos = pipeline->ssbo_count;
+      nir->info.num_textures = pipeline->tex_count;
+      nir->info.num_images = pipeline->img_count;
 
       for (int c = 0; c < 3; c++)
          pipeline->local_size[c] = nir->info.workgroup_size[c];
@@ -501,10 +706,12 @@ fd4vk_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
          break;
       }
 
-      pipeline->bo = fd_bo_new(device->dev, pipeline->v->info.size,
-                               FD_BO_GPUREADONLY, "vk compute shader");
-      memcpy(fd_bo_map(pipeline->bo), pipeline->v->bin,
-             pipeline->v->info.size);
+      if (!fd4vk_variant_upload(device, pipeline->v)) {
+         ir3_shader_destroy(pipeline->shader);
+         vk_object_free(&device->vk, pAllocator, pipeline);
+         result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         break;
+      }
 
       pPipelines[i] = fd4vk_pipeline_to_handle(pipeline);
    }
@@ -521,7 +728,12 @@ fd4vk_DestroyPipeline(VkDevice _device, VkPipeline _pipeline,
 
    if (!pipeline)
       return;
-   fd_bo_del(pipeline->bo);
+   for (struct ir3_shader_variant *v = pipeline->shader->variants; v;
+        v = v->next) {
+      if (v->bo)
+         fd_bo_del(v->bo);
+      v->bo = NULL;
+   }
    ir3_shader_destroy(pipeline->shader);
    vk_object_free(&device->vk, pAllocator, pipeline);
 }
@@ -624,9 +836,8 @@ emit_restore(struct fd_ringbuffer *ring)
 
 /* As cs_program_emit() in fd4_compute.c */
 static void
-emit_cs_program(struct fd_ringbuffer *ring, struct fd4vk_pipeline *pipeline)
+emit_cs_program(struct fd_ringbuffer *ring, const struct ir3_shader_variant *v)
 {
-   const struct ir3_shader_variant *v = pipeline->v;
    const struct ir3_info *i = &v->info;
    enum a3xx_threadsize thrsz = i->double_threadsize ? FOUR_QUADS : TWO_QUADS;
 
@@ -685,7 +896,7 @@ emit_cs_program(struct fd_ringbuffer *ring, struct fd4vk_pipeline *pipeline)
    OUT_RING(ring, 0x00000000);
 
    OUT_PKT0(ring, REG_A4XX_SP_CS_OBJ_START, 1);
-   OUT_RELOC(ring, pipeline->bo, 0, 0, 0);
+   OUT_RELOC(ring, v->bo, 0, 0, 0);
 
    OUT_PKT0(ring, REG_A4XX_SP_CS_LENGTH_REG, 1);
    OUT_RING(ring, v->instrlen);
@@ -697,7 +908,7 @@ emit_cs_program(struct fd_ringbuffer *ring, struct fd4vk_pipeline *pipeline)
                         CP_LOAD_STATE4_0_STATE_SRC(SS4_INDIRECT) |
                         CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_SHADER) |
                         CP_LOAD_STATE4_0_NUM_UNIT(v->instrlen));
-      OUT_RELOC(ring, pipeline->bo, 0,
+      OUT_RELOC(ring, v->bo, 0,
                 CP_LOAD_STATE4_1_STATE_TYPE(ST4_SHADER), 0);
    }
 }
@@ -772,9 +983,9 @@ emit_const_direct(struct fd_ringbuffer *ring, uint32_t vec4, uint32_t dwords,
  * file, as ir3_emit_user_consts() and ir3_emit_ubos() */
 static void
 emit_consts(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
-            struct fd4vk_pipeline *pipeline, const uint32_t *push)
+            struct fd4vk_pipeline *pipeline,
+            const struct ir3_shader_variant *v, const uint32_t *push)
 {
-   const struct ir3_shader_variant *v = pipeline->v;
    const struct ir3_const_state *cs = ir3_const_state(v);
    const struct ir3_ubo_analysis_state *state = &cs->ubo_state;
    struct fd4vk_descriptor ubos[64];
@@ -791,7 +1002,7 @@ emit_consts(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
    gather_buffers(cmd, pipeline, true, ubos, num_ubos);
    if (cs->consts_ubo.idx >= 0 && cs->consts_ubo.idx < (int)num_ubos) {
       ubos[cs->consts_ubo.idx] = (struct fd4vk_descriptor) {
-         .bo = pipeline->bo,
+         .bo = v->bo,
          .offset = v->info.constant_data_offset,
          .range = v->constant_data_size,
       };
@@ -896,16 +1107,297 @@ emit_ssbos(struct fd_ringbuffer *ring, uint32_t count,
 
 #define FD4VK_MAX_SSBOS 64
 
+#define FD4VK_MAX_TEX 32
+
+/* The bound texture, sampler and image descriptors of a pipeline */
+struct fd4vk_bound {
+   struct fd4vk_descriptor tex[FD4VK_MAX_TEX];
+   struct fd4vk_sampler *samp[FD4VK_MAX_TEX];
+   struct fd4vk_descriptor img[FD4VK_MAX_TEX];
+};
+
+static void
+gather_textures(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline,
+                struct fd4vk_bound *bound)
+{
+   memset(bound, 0, sizeof(*bound));
+
+   for (uint32_t s = 0; s < pipeline->set_count; s++) {
+      struct fd4vk_descriptor_set *set = cmd->compute.sets[s];
+      if (!set)
+         continue;
+      for (uint32_t b = 0; b < set->layout->binding_count; b++) {
+         const struct fd4vk_set_binding *sb = &set->layout->bindings[b];
+         for (uint32_t e = 0; e < sb->count; e++) {
+            const struct fd4vk_descriptor *d = &set->descs[sb->first + e];
+            uint32_t i;
+            if (fd4vk_is_texture(sb->type) &&
+                (i = pipeline->tex_base[s][b] + e) < FD4VK_MAX_TEX)
+               bound->tex[i] = *d;
+            if (fd4vk_is_sampler(sb->type) &&
+                (i = pipeline->samp_base[s][b] + e) < FD4VK_MAX_TEX)
+               bound->samp[i] = d->sampler;
+            if (fd4vk_is_image(sb->type) &&
+                (i = pipeline->img_base[s][b] + e) < FD4VK_MAX_TEX)
+               bound->img[i] = *d;
+         }
+      }
+   }
+}
+
+/* The variant for the bound textures: only texture gather depends on them */
+static struct ir3_shader_variant *
+pipeline_variant(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline,
+                 const struct fd4vk_bound *bound)
+{
+   if (!pipeline->uses_tg4)
+      return pipeline->v;
+
+   struct ir3_shader_key key = { .has_per_samp = true };
+   for (uint32_t i = 0; i < MIN2(pipeline->tex_count, 16); i++) {
+      const struct fd4vk_descriptor *d = &bound->tex[i];
+      key.fsampler_swizzles[i] = d->iview   ? d->iview->swizzle_key
+                                 : d->bview ? d->bview->swizzle_key
+                                            : 0x688;
+   }
+
+   bool created;
+   struct ir3_shader_variant *v =
+      ir3_shader_get_variant(pipeline->shader, &key, false, false, &created);
+   if (!v || !fd4vk_variant_upload(cmd->device, v)) {
+      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+      return NULL;
+   }
+   return v;
+}
+
+static void
+emit_tex_entry(struct fd_ringbuffer *ring, const struct fd4vk_descriptor *d,
+               uint32_t tex0_override, bool override)
+{
+   if (d->iview && d->iview->image->mem) {
+      const struct fd4vk_image_view *iv = d->iview;
+      OUT_RING(ring, override ? tex0_override : iv->tex[0]);
+      OUT_RING(ring, iv->tex[1]);
+      OUT_RING(ring, iv->tex[2]);
+      OUT_RING(ring, iv->tex[3]);
+      OUT_RELOC(ring, iv->image->mem->bo, iv->offset, iv->tex4, 0);
+   } else if (d->bview) {
+      const struct fd4vk_buffer_view *bv = d->bview;
+      OUT_RING(ring, override ? tex0_override : bv->tex[0]);
+      OUT_RING(ring, bv->tex[1]);
+      OUT_RING(ring, bv->tex[2]);
+      OUT_RING(ring, bv->tex[3]);
+      OUT_RELOC(ring, bv->bo, bv->offset, 0, 0);
+   } else {
+      for (int i = 0; i < 5; i++)
+         OUT_RING(ring, 0);
+   }
+   OUT_RING(ring, 0);
+   OUT_RING(ring, 0);
+   OUT_RING(ring, 0);
+}
+
+static uint32_t
+tg4_tex0(const struct fd4vk_descriptor *d)
+{
+   uint32_t tex0 = d->iview ? d->iview->tex[0] : d->bview ? d->bview->tex[0] : 0;
+   enum pipe_format format = d->iview ? d->iview->format : PIPE_FORMAT_NONE;
+
+   tex0 &= ~(0xfff << 4);
+   tex0 |= A4XX_TEX_CONST_0_SWIZ_X(A4XX_TEX_X) |
+           A4XX_TEX_CONST_0_SWIZ_Y(A4XX_TEX_Y) |
+           A4XX_TEX_CONST_0_SWIZ_Z(A4XX_TEX_Z) |
+           A4XX_TEX_CONST_0_SWIZ_W(A4XX_TEX_W);
+
+   /* Integer formats are gathered as unorm and fixed up in the shader, as
+    * emit_textures() in fd4_emit.c */
+   if (format != PIPE_FORMAT_NONE && util_format_is_pure_integer(format)) {
+      enum a4xx_tex_fmt fmt;
+      switch (fd4_pipe2tex(format)) {
+      case TFMT4_8_8_8_8_UINT: case TFMT4_8_8_8_8_SINT: fmt = TFMT4_8_8_8_8_UNORM; break;
+      case TFMT4_8_8_UINT: case TFMT4_8_8_SINT: fmt = TFMT4_8_8_UNORM; break;
+      case TFMT4_8_UINT: case TFMT4_8_SINT: fmt = TFMT4_8_UNORM; break;
+      case TFMT4_16_16_16_16_UINT: case TFMT4_16_16_16_16_SINT: fmt = TFMT4_16_16_16_16_UNORM; break;
+      case TFMT4_16_16_UINT: case TFMT4_16_16_SINT: fmt = TFMT4_16_16_UNORM; break;
+      case TFMT4_16_UINT: case TFMT4_16_SINT: fmt = TFMT4_16_UNORM; break;
+      case TFMT4_32_32_32_32_UINT: case TFMT4_32_32_32_32_SINT: fmt = TFMT4_32_32_32_32_FLOAT; break;
+      case TFMT4_32_32_UINT: case TFMT4_32_32_SINT: fmt = TFMT4_32_32_FLOAT; break;
+      case TFMT4_32_UINT: case TFMT4_32_SINT: fmt = TFMT4_32_FLOAT; break;
+      case TFMT4_10_10_10_2_UINT: fmt = TFMT4_10_10_10_2_UNORM; break;
+      default: fmt = fd4_pipe2tex(format); break;
+      }
+      tex0 = (tex0 & ~A4XX_TEX_CONST_0_FMT__MASK) | A4XX_TEX_CONST_0_FMT(fmt);
+   }
+   return tex0;
+}
+
+/* Samplers, textures and border colors of a stage, as emit_textures() */
+static void
+emit_textures(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
+              enum a4xx_state_block sb, uint32_t bcolor_reg,
+              const struct ir3_shader_variant *v,
+              struct fd4vk_pipeline *pipeline, const struct fd4vk_bound *bound)
+{
+   uint32_t num_tex = MIN2(pipeline->tex_count, FD4VK_MAX_TEX);
+   uint32_t num_samp = MIN2(pipeline->samp_count, FD4VK_MAX_TEX);
+   bool needs_border = false;
+
+   if (num_tex || num_samp) {
+      uint32_t n = align(MAX2(num_samp, 1), 2);
+      OUT_PKT3(ring, CP_LOAD_STATE4, 2 + 2 * n);
+      OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(0) |
+                        CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+                        CP_LOAD_STATE4_0_STATE_BLOCK(sb) |
+                        CP_LOAD_STATE4_0_NUM_UNIT(n));
+      OUT_RING(ring, CP_LOAD_STATE4_1_STATE_TYPE(ST4_SHADER) |
+                        CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
+      for (uint32_t i = 0; i < n; i++) {
+         const struct fd4vk_sampler *s = i < num_samp ? bound->samp[i] : NULL;
+         OUT_RING(ring, s ? s->samp[0] : 0);
+         OUT_RING(ring, s ? s->samp[1] : 0);
+         needs_border |= s && s->needs_border;
+      }
+   }
+
+   uint32_t total = num_tex + v->tg4.count;
+   if (total) {
+      OUT_PKT3(ring, CP_LOAD_STATE4, 2 + 8 * total);
+      OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(0) |
+                        CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+                        CP_LOAD_STATE4_0_STATE_BLOCK(sb) |
+                        CP_LOAD_STATE4_0_NUM_UNIT(total));
+      OUT_RING(ring, CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS) |
+                        CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
+      for (uint32_t i = 0; i < num_tex; i++)
+         emit_tex_entry(ring, &bound->tex[i], 0, false);
+      for (uint32_t i = 0; i < v->tg4.count; i++) {
+         const struct fd4vk_descriptor *d = &bound->tex[v->tg4.orig_idx[i]];
+         emit_tex_entry(ring, d, tg4_tex0(d), true);
+      }
+   }
+
+   if (needs_border) {
+      struct fd_bo *bo;
+      uint32_t offset;
+      uint8_t *map = fd4vk_cmd_upload(cmd, num_samp * FD4VK_BORDER_SIZE,
+                                      FD4VK_BORDER_SIZE, &bo, &offset);
+      if (map) {
+         for (uint32_t i = 0; i < num_samp; i++) {
+            if (bound->samp[i])
+               memcpy(map + i * FD4VK_BORDER_SIZE, bound->samp[i]->border,
+                      FD4VK_BORDER_SIZE);
+         }
+         OUT_PKT0(ring, bcolor_reg, 1);
+         OUT_RELOC(ring, bo, offset, 0, 0);
+      }
+   }
+}
+
+/* Storage images after the SSBOs, as fd4_emit_images() */
+static void
+emit_images(struct fd_ringbuffer *ring, enum a4xx_state_block texsb,
+            enum a4xx_state_block imgsb, const struct ir3_shader_variant *v,
+            struct fd4vk_pipeline *pipeline, const struct fd4vk_bound *bound)
+{
+   const struct ir3_ibo_mapping *m = &v->image_mapping;
+
+   for (uint32_t i = 0; i < MIN2(pipeline->img_count, FD4VK_MAX_TEX); i++) {
+      const struct fd4vk_descriptor *d = &bound->img[i];
+      const struct fd4vk_storage_state *st;
+      struct fd_bo *bo;
+      uint64_t offset;
+      enum pipe_format format;
+
+      if (d->iview && d->iview->image->mem) {
+         st = &d->iview->storage;
+         bo = d->iview->image->mem->bo;
+         offset = d->iview->offset;
+         format = d->iview->format;
+      } else if (d->bview) {
+         st = &d->bview->storage;
+         bo = d->bview->bo;
+         offset = d->bview->offset;
+         format = vk_format_to_pipe_format(d->bview->vk.format);
+      } else {
+         continue;
+      }
+
+      if (m->image_to_tex[i] != UAV_INVALID) {
+         OUT_PKT3(ring, CP_LOAD_STATE4, 2 + 8);
+         OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(m->image_to_tex[i] + m->tex_base) |
+                           CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+                           CP_LOAD_STATE4_0_STATE_BLOCK(texsb) |
+                           CP_LOAD_STATE4_0_NUM_UNIT(1));
+         OUT_RING(ring, CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS) |
+                           CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
+         OUT_RING(ring, A4XX_TEX_CONST_0_FMT(fd4_pipe2tex(format)) |
+                           A4XX_TEX_CONST_0_TYPE(st->type) |
+                           fd4_tex_swiz(format, PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y,
+                                        PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W) |
+                           COND(util_format_is_srgb(format),
+                                A4XX_TEX_CONST_0_SRGB));
+         OUT_RING(ring, A4XX_TEX_CONST_1_WIDTH(st->width) |
+                           A4XX_TEX_CONST_1_HEIGHT(st->height));
+         OUT_RING(ring, A4XX_TEX_CONST_2_PITCHALIGN(st->pitchalign) |
+                           A4XX_TEX_CONST_2_PITCH(st->pitch) |
+                           COND(st->buffer, A4XX_TEX_CONST_2_BUFFER));
+         OUT_RING(ring, A4XX_TEX_CONST_3_DEPTH(st->depth) |
+                           A4XX_TEX_CONST_3_LAYERSZ(st->array_pitch));
+         OUT_RELOC(ring, bo, offset, st->tex4, 0);
+         OUT_RING(ring, 0);
+         OUT_RING(ring, 0);
+         OUT_RING(ring, 0);
+      }
+
+      uint32_t slot = v->num_ssbos + i;
+      OUT_PKT3(ring, CP_LOAD_STATE4, 2 + 4);
+      OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(slot) |
+                        CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+                        CP_LOAD_STATE4_0_STATE_BLOCK(imgsb) |
+                        CP_LOAD_STATE4_0_NUM_UNIT(1));
+      OUT_RING(ring, CP_LOAD_STATE4_1_STATE_TYPE(0) |
+                        CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
+      OUT_RELOC(ring, bo, offset, 0, 0);
+      OUT_RING(ring, A4XX_SSBO_0_1_PITCH(st->pitch));
+      OUT_RING(ring, A4XX_SSBO_0_2_ARRAY_PITCH(st->array_pitch));
+      OUT_RING(ring, A4XX_SSBO_0_3_CPP(st->cpp));
+
+      OUT_PKT3(ring, CP_LOAD_STATE4, 2 + 2);
+      OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(slot) |
+                        CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+                        CP_LOAD_STATE4_0_STATE_BLOCK(imgsb) |
+                        CP_LOAD_STATE4_0_NUM_UNIT(1));
+      OUT_RING(ring, CP_LOAD_STATE4_1_STATE_TYPE(1) |
+                        CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
+      OUT_RING(ring, A4XX_SSBO_1_0_CPP(st->cpp) | A4XX_SSBO_1_0_FMT(st->fmt) |
+                        A4XX_SSBO_1_0_WIDTH(st->width));
+      OUT_RING(ring, A4XX_SSBO_1_1_HEIGHT(st->height) |
+                        A4XX_SSBO_1_1_DEPTH(st->depth));
+   }
+}
+
 static void
 emit_dispatch(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline,
-              const struct fd4vk_descriptor *ssbos, const uint32_t *push,
+              const struct fd4vk_descriptor *ssbos,
+              const struct fd4vk_bound *bound, const uint32_t *push,
               uint32_t baseX, uint32_t baseY, uint32_t baseZ, uint32_t x,
               uint32_t y, uint32_t z)
 {
+   static const struct fd4vk_bound no_textures;
+   if (!bound)
+      bound = &no_textures;
+
+   const struct ir3_shader_variant *v = pipeline_variant(cmd, pipeline, bound);
+   if (!v)
+      return;
+
    uint32_t ssbo_count = MIN2(pipeline->ssbo_count, FD4VK_MAX_SSBOS);
    struct fd_ringbuffer *ring = fd4vk_cs_reserve(
-      cmd, 640 + 4 * pipeline->v->imm_state.count + 6 * ssbo_count +
-              4 * pipeline->ubo_count + 4 * IR3_MAX_UBO_PUSH_RANGES);
+      cmd, 640 + 4 * v->imm_state.count + 6 * ssbo_count +
+              4 * pipeline->ubo_count + 4 * IR3_MAX_UBO_PUSH_RANGES +
+              2 * FD4VK_MAX_TEX + 8 * (pipeline->tex_count + v->tg4.count) +
+              24 * pipeline->img_count);
    if (!ring)
       return;
 
@@ -914,14 +1406,19 @@ emit_dispatch(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline,
       cmd->restored = true;
    }
 
-   emit_cs_program(ring, pipeline);
+   emit_cs_program(ring, v);
 
+   emit_textures(cmd, ring, SB4_CS_TEX, REG_A4XX_TPL1_TP_CS_BORDER_COLOR_BASE_ADDR,
+                 v, pipeline, bound);
    OUT_PKT0(ring, REG_A4XX_TPL1_TP_FS_TEX_COUNT, 1);
-   OUT_RING(ring, A4XX_TPL1_TP_FS_TEX_COUNT_CS(0));
+   OUT_RING(ring, A4XX_TPL1_TP_FS_TEX_COUNT_CS(
+                     pipeline->img_count ? 0x80
+                                         : pipeline->tex_count + v->tg4.count));
 
    emit_ssbos(ring, ssbo_count, ssbos);
-   emit_consts(cmd, ring, pipeline, push);
-   emit_immediates(ring, pipeline->v);
+   emit_images(ring, SB4_CS_TEX, SB4_CS_SSBO, v, pipeline, bound);
+   emit_consts(cmd, ring, pipeline, v, push);
+   emit_immediates(ring, v);
 
    const uint32_t *ls = pipeline->local_size;
    OUT_PKT0(ring, REG_A4XX_HLSQ_CL_NDRANGE_0, 7);
@@ -955,54 +1452,26 @@ fd4vk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseX,
    if (!pipeline || !x || !y || !z)
       return;
 
+   struct fd4vk_bound bound;
+
    gather_buffers(cmd, pipeline, false, ssbos,
                   MIN2(pipeline->ssbo_count, FD4VK_MAX_SSBOS));
-   emit_dispatch(cmd, pipeline, ssbos, cmd->compute.push, baseX, baseY, baseZ,
-                 x, y, z);
+   gather_textures(cmd, pipeline, &bound);
+   emit_dispatch(cmd, pipeline, ssbos, &bound, cmd->compute.push, baseX, baseY,
+                 baseZ, x, y, z);
 }
 
 /* Internal pipelines */
 
 static VkResult
-meta_init_locked(struct fd4vk_device *device)
+meta_pipeline(struct fd4vk_device *device, const uint32_t *code, size_t size,
+              VkPipeline *pipeline)
 {
    VkDevice _device = fd4vk_device_to_handle(device);
-   VkResult result;
-
-   if (device->copy_pipeline)
-      return VK_SUCCESS;
-
-   const VkDescriptorSetLayoutBinding bindings[2] = {
-      { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT },
-      { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT },
-   };
-   const VkDescriptorSetLayoutCreateInfo dslci = {
-      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-      .bindingCount = 2,
-      .pBindings = bindings,
-   };
-   result = fd4vk_CreateDescriptorSetLayout(_device, &dslci, NULL,
-                                            &device->meta_set_layout);
-   if (result != VK_SUCCESS)
-      return result;
-
-   const VkPushConstantRange range = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 16 };
-   const VkPipelineLayoutCreateInfo plci = {
-      .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-      .setLayoutCount = 1,
-      .pSetLayouts = &device->meta_set_layout,
-      .pushConstantRangeCount = 1,
-      .pPushConstantRanges = &range,
-   };
-   result = device->vk.dispatch_table.CreatePipelineLayout(
-      _device, &plci, NULL, &device->meta_layout);
-   if (result != VK_SUCCESS)
-      return result;
-
    const VkShaderModuleCreateInfo smci = {
       .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
-      .codeSize = sizeof(fd4vk_copy_spv),
-      .pCode = fd4vk_copy_spv,
+      .codeSize = size,
+      .pCode = code,
    };
    const VkComputePipelineCreateInfo cpci = {
       .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
@@ -1015,17 +1484,77 @@ meta_init_locked(struct fd4vk_device *device)
       .layout = device->meta_layout,
    };
    return fd4vk_CreateComputePipelines(_device, VK_NULL_HANDLE, 1, &cpci, NULL,
-                                       &device->copy_pipeline);
+                                       pipeline);
 }
 
-static struct fd4vk_pipeline *
-meta_copy_pipeline(struct fd4vk_device *device)
+static VkResult
+meta_init_locked(struct fd4vk_device *device)
 {
+   VkDevice _device = fd4vk_device_to_handle(device);
+   VkResult result;
+
+   if (device->fill_pipeline)
+      return VK_SUCCESS;
+
+   if (!device->meta_set_layout) {
+      const VkDescriptorSetLayoutBinding bindings[2] = {
+         { 0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT },
+         { 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT },
+      };
+      const VkDescriptorSetLayoutCreateInfo dslci = {
+         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+         .bindingCount = 2,
+         .pBindings = bindings,
+      };
+      result = fd4vk_CreateDescriptorSetLayout(_device, &dslci, NULL,
+                                               &device->meta_set_layout);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   if (!device->meta_layout) {
+      const VkPushConstantRange range = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 64 };
+      const VkPipelineLayoutCreateInfo plci = {
+         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+         .setLayoutCount = 1,
+         .pSetLayouts = &device->meta_set_layout,
+         .pushConstantRangeCount = 1,
+         .pPushConstantRanges = &range,
+      };
+      result = device->vk.dispatch_table.CreatePipelineLayout(
+         _device, &plci, NULL, &device->meta_layout);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   if (!device->copy_pipeline) {
+      result = meta_pipeline(device, fd4vk_copy_spv, sizeof(fd4vk_copy_spv),
+                             &device->copy_pipeline);
+      if (result != VK_SUCCESS)
+         return result;
+   }
+
+   return meta_pipeline(device, fd4vk_fill_spv, sizeof(fd4vk_fill_spv),
+                        &device->fill_pipeline);
+}
+
+static bool
+meta_get(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline **copy,
+         struct fd4vk_pipeline **fill)
+{
+   struct fd4vk_device *device = cmd->device;
+
    simple_mtx_lock(&device->meta_lock);
    VkResult result = meta_init_locked(device);
    simple_mtx_unlock(&device->meta_lock);
-   return result == VK_SUCCESS ? fd4vk_pipeline_from_handle(device->copy_pipeline)
-                               : NULL;
+
+   if (result != VK_SUCCESS) {
+      vk_command_buffer_set_error(&cmd->vk, result);
+      return false;
+   }
+   *copy = fd4vk_pipeline_from_handle(device->copy_pipeline);
+   *fill = fd4vk_pipeline_from_handle(device->fill_pipeline);
+   return true;
 }
 
 void
@@ -1034,6 +1563,7 @@ fd4vk_meta_finish(struct fd4vk_device *device)
    VkDevice _device = fd4vk_device_to_handle(device);
 
    fd4vk_DestroyPipeline(_device, device->copy_pipeline, NULL);
+   fd4vk_DestroyPipeline(_device, device->fill_pipeline, NULL);
    if (device->meta_layout)
       device->vk.dispatch_table.DestroyPipelineLayout(_device,
                                                       device->meta_layout, NULL);
@@ -1042,36 +1572,102 @@ fd4vk_meta_finish(struct fd4vk_device *device)
          &device->vk, vk_descriptor_set_layout_from_handle(device->meta_set_layout));
 }
 
-/* Copy @size bytes between buffer objects with the copy shader */
+/* A rectangle of bytes in a buffer object: rows of row_bytes, pitch apart,
+ * in layers layer_size apart */
+struct fd4vk_rows {
+   struct fd_bo *bo;
+   uint64_t offset;
+   uint32_t pitch, layer_size;
+};
+
+static uint64_t
+rows_extent(const struct fd4vk_rows *r, uint32_t row_bytes, uint32_t rows,
+            uint32_t layers)
+{
+   return (uint64_t)(layers - 1) * r->layer_size +
+          (uint64_t)(rows - 1) * r->pitch + row_bytes;
+}
+
+/* Copy rows between buffer objects; one dispatch for up to 65535 rows and
+ * layers */
+static void
+meta_copy_rows(struct fd4vk_cmd_buffer *cmd, const struct fd4vk_rows *src,
+               const struct fd4vk_rows *dst, uint32_t row_bytes, uint32_t rows,
+               uint32_t layers)
+{
+   struct fd4vk_pipeline *copy, *fill;
+
+   if (!row_bytes || !rows || !layers || !meta_get(cmd, &copy, &fill))
+      return;
+
+   uint32_t src_rem = src->offset & 63, dst_rem = dst->offset & 63;
+   struct fd4vk_descriptor ssbos[2] = {
+      { src->bo, src->offset - src_rem,
+        align(src_rem + rows_extent(src, row_bytes, rows, layers), 4) + 4 },
+      { dst->bo, dst->offset - dst_rem,
+        align(dst_rem + rows_extent(dst, row_bytes, rows, layers), 4) + 4 },
+   };
+   uint32_t push[16] = {
+      src_rem, dst_rem, row_bytes, src->pitch, dst->pitch, src->layer_size,
+      dst->layer_size,
+   };
+   uint32_t dwords = DIV_ROUND_UP(row_bytes + 3, 4) + 1;
+
+   emit_dispatch(cmd, copy, ssbos, NULL, push, 0, 0, 0,
+                 DIV_ROUND_UP(dwords, 64), rows, layers);
+}
+
+/* Fill rows with a repeated cpp-byte pattern under a byte mask */
+static void
+meta_fill_rows(struct fd4vk_cmd_buffer *cmd, const struct fd4vk_rows *dst,
+               uint32_t row_bytes, uint32_t rows, uint32_t layers,
+               uint32_t cpp, const uint32_t pattern[4], const uint32_t mask[4])
+{
+   struct fd4vk_pipeline *copy, *fill;
+
+   if (!row_bytes || !rows || !layers || !meta_get(cmd, &copy, &fill))
+      return;
+
+   uint32_t dst_rem = dst->offset & 63;
+   struct fd4vk_descriptor ssbos[2] = {
+      { dst->bo, dst->offset - dst_rem, 4 },
+      { dst->bo, dst->offset - dst_rem,
+        align(dst_rem + rows_extent(dst, row_bytes, rows, layers), 4) + 4 },
+   };
+   uint32_t push[16] = {
+      dst_rem, row_bytes, dst->pitch, dst->layer_size, cpp, 0, 0, 0,
+      pattern[0], pattern[1], pattern[2], pattern[3],
+      mask[0], mask[1], mask[2], mask[3],
+   };
+   uint32_t dwords = DIV_ROUND_UP(row_bytes + 3, 4) + 1;
+
+   emit_dispatch(cmd, fill, ssbos, NULL, push, 0, 0, 0,
+                 DIV_ROUND_UP(dwords, 64), rows, layers);
+}
+
 static void
 meta_copy(struct fd4vk_cmd_buffer *cmd, struct fd_bo *src_bo, uint64_t src,
           struct fd_bo *dst_bo, uint64_t dst, uint64_t size)
 {
-   struct fd4vk_pipeline *pipeline = meta_copy_pipeline(cmd->device);
-   /* Dwords per dispatch: 65535 groups of 64 */
-   const uint64_t chunk = 65535ull * 64 * 4;
-
-   if (!pipeline) {
-      vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
-      return;
-   }
+   /* Up to 64K rows of 64K per dispatch */
+   const uint32_t row = 65536;
 
    while (size) {
-      uint32_t n = MIN2(size, chunk);
-      uint32_t src_rem = src & 63, dst_rem = dst & 63;
-      struct fd4vk_descriptor ssbos[2] = {
-         { src_bo, src - src_rem, align(src_rem + n, 4) + 4 },
-         { dst_bo, dst - dst_rem, align(dst_rem + n, 4) + 4 },
-      };
-      uint32_t push[4] = { src_rem, dst_rem, n, 0 };
-      uint32_t dwords = DIV_ROUND_UP(dst_rem + n, 4) - dst_rem / 4;
-
-      emit_dispatch(cmd, pipeline, ssbos, push, 0, 0, 0,
-                    DIV_ROUND_UP(dwords, 64), 1, 1);
-
-      src += n;
-      dst += n;
-      size -= n;
+      uint64_t rows = MIN2(size / row, 65535);
+      if (rows) {
+         struct fd4vk_rows s = { src_bo, src, row, 0 };
+         struct fd4vk_rows d = { dst_bo, dst, row, 0 };
+         meta_copy_rows(cmd, &s, &d, row, rows, 1);
+      } else {
+         rows = 1;
+         struct fd4vk_rows s = { src_bo, src, 0, 0 };
+         struct fd4vk_rows d = { dst_bo, dst, 0, 0 };
+         meta_copy_rows(cmd, &s, &d, size, 1, 1);
+         return;
+      }
+      src += rows * row;
+      dst += rows * row;
+      size -= rows * row;
    }
 }
 
@@ -1087,5 +1683,212 @@ fd4vk_CmdCopyBuffer2(VkCommandBuffer commandBuffer,
       const VkBufferCopy2 *r = &pInfo->pRegions[i];
       meta_copy(cmd, src->mem->bo, src->offset + r->srcOffset, dst->mem->bo,
                 dst->offset + r->dstOffset, r->size);
+   }
+}
+
+/* The rows of an image region: level, first layer (or 3D slice) and texel
+ * offset; returns the layer count through *layers */
+static struct fd4vk_rows
+image_rows(const struct fd4vk_image *image, const VkImageSubresourceLayers *sub,
+           VkOffset3D offset, VkExtent3D extent, uint32_t *layers)
+{
+   const struct fdl_layout *l = &image->layout;
+   enum pipe_format format = l->format;
+   uint32_t bw = util_format_get_blockwidth(format);
+   uint32_t bh = util_format_get_blockheight(format);
+   uint32_t level = sub->mipLevel;
+   bool is_3d = image->vk.image_type == VK_IMAGE_TYPE_3D;
+   uint32_t layer = is_3d ? offset.z : sub->baseArrayLayer;
+
+   *layers = is_3d ? extent.depth
+                   : vk_image_subresource_layer_count(&image->vk, sub);
+
+   return (struct fd4vk_rows) {
+      .bo = image->mem->bo,
+      .offset = fd4vk_image_offset(image, level, layer) +
+                (offset.y / bh) * fdl_pitch(l, level) +
+                (offset.x / bw) * l->cpp,
+      .pitch = fdl_pitch(l, level),
+      .layer_size = fdl_layer_stride(l, level),
+   };
+}
+
+static void
+buffer_image_copy(struct fd4vk_cmd_buffer *cmd, struct fd4vk_buffer *buffer,
+                  struct fd4vk_image *image, const VkBufferImageCopy2 *r,
+                  bool to_image)
+{
+   enum pipe_format format = image->layout.format;
+   uint32_t bw = util_format_get_blockwidth(format);
+   uint32_t bh = util_format_get_blockheight(format);
+   uint32_t cpp = image->layout.cpp;
+   VkExtent3D extent = vk_image_sanitize_extent(&image->vk, r->imageExtent);
+   uint32_t row_len = r->bufferRowLength ? r->bufferRowLength : extent.width;
+   uint32_t img_h = r->bufferImageHeight ? r->bufferImageHeight : extent.height;
+   uint32_t layers;
+
+   struct fd4vk_rows img = image_rows(image, &r->imageSubresource,
+                                      vk_image_sanitize_offset(&image->vk,
+                                                               r->imageOffset),
+                                      extent, &layers);
+   struct fd4vk_rows buf = {
+      .bo = buffer->mem->bo,
+      .offset = buffer->offset + r->bufferOffset,
+      .pitch = DIV_ROUND_UP(row_len, bw) * cpp,
+      .layer_size = DIV_ROUND_UP(row_len, bw) * cpp * DIV_ROUND_UP(img_h, bh),
+   };
+   uint32_t row_bytes = DIV_ROUND_UP(extent.width, bw) * cpp;
+   uint32_t rows = DIV_ROUND_UP(extent.height, bh);
+
+   if (to_image)
+      meta_copy_rows(cmd, &buf, &img, row_bytes, rows, layers);
+   else
+      meta_copy_rows(cmd, &img, &buf, row_bytes, rows, layers);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_CmdCopyBufferToImage2(VkCommandBuffer commandBuffer,
+                            const VkCopyBufferToImageInfo2 *pInfo)
+{
+   VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(fd4vk_buffer, buffer, pInfo->srcBuffer);
+   VK_FROM_HANDLE(fd4vk_image, image, pInfo->dstImage);
+
+   for (uint32_t i = 0; i < pInfo->regionCount; i++)
+      buffer_image_copy(cmd, buffer, image, &pInfo->pRegions[i], true);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_CmdCopyImageToBuffer2(VkCommandBuffer commandBuffer,
+                            const VkCopyImageToBufferInfo2 *pInfo)
+{
+   VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(fd4vk_image, image, pInfo->srcImage);
+   VK_FROM_HANDLE(fd4vk_buffer, buffer, pInfo->dstBuffer);
+
+   for (uint32_t i = 0; i < pInfo->regionCount; i++)
+      buffer_image_copy(cmd, buffer, image, &pInfo->pRegions[i], false);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_CmdCopyImage2(VkCommandBuffer commandBuffer,
+                    const VkCopyImageInfo2 *pInfo)
+{
+   VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(fd4vk_image, src, pInfo->srcImage);
+   VK_FROM_HANDLE(fd4vk_image, dst, pInfo->dstImage);
+
+   for (uint32_t i = 0; i < pInfo->regionCount; i++) {
+      const VkImageCopy2 *r = &pInfo->pRegions[i];
+      enum pipe_format sfmt = src->layout.format;
+      enum pipe_format dfmt = dst->layout.format;
+      VkExtent3D extent = vk_image_sanitize_extent(&src->vk, r->extent);
+      uint32_t sl, dl;
+
+      struct fd4vk_rows s = image_rows(src, &r->srcSubresource,
+                                       vk_image_sanitize_offset(&src->vk,
+                                                                r->srcOffset),
+                                       extent, &sl);
+      /* Compressed <-> uncompressed copies count source blocks */
+      VkExtent3D dext = {
+         DIV_ROUND_UP(extent.width, util_format_get_blockwidth(sfmt)) *
+            util_format_get_blockwidth(dfmt),
+         DIV_ROUND_UP(extent.height, util_format_get_blockheight(sfmt)) *
+            util_format_get_blockheight(dfmt),
+         extent.depth,
+      };
+      struct fd4vk_rows d = image_rows(dst, &r->dstSubresource,
+                                       vk_image_sanitize_offset(&dst->vk,
+                                                                r->dstOffset),
+                                       dext, &dl);
+      uint32_t row_bytes =
+         DIV_ROUND_UP(extent.width, util_format_get_blockwidth(sfmt)) *
+         src->layout.cpp;
+      uint32_t rows =
+         DIV_ROUND_UP(extent.height, util_format_get_blockheight(sfmt));
+
+      meta_copy_rows(cmd, &s, &d, row_bytes, rows, MIN2(sl, dl));
+   }
+}
+
+static void
+clear_subresources(struct fd4vk_cmd_buffer *cmd, struct fd4vk_image *image,
+                   const VkImageSubresourceRange *range, uint32_t cpp,
+                   const uint32_t pattern[4], const uint32_t mask[4])
+{
+   enum pipe_format format = image->layout.format;
+   uint32_t levels = vk_image_subresource_level_count(&image->vk, range);
+
+   for (uint32_t i = 0; i < levels; i++) {
+      uint32_t level = range->baseMipLevel + i;
+      VkExtent3D ext = vk_image_mip_level_extent(&image->vk, level);
+      bool is_3d = image->vk.image_type == VK_IMAGE_TYPE_3D;
+      struct fd4vk_rows rows = {
+         .bo = image->mem->bo,
+         .offset = fd4vk_image_offset(image, level,
+                                      is_3d ? 0 : range->baseArrayLayer),
+         .pitch = fdl_pitch(&image->layout, level),
+         .layer_size = fdl_layer_stride(&image->layout, level),
+      };
+      uint32_t layers = is_3d ? ext.depth
+                              : vk_image_subresource_layer_count(&image->vk,
+                                                                 range);
+      meta_fill_rows(cmd, &rows,
+                     DIV_ROUND_UP(ext.width, util_format_get_blockwidth(format)) *
+                        cpp,
+                     DIV_ROUND_UP(ext.height, util_format_get_blockheight(format)),
+                     layers, cpp, pattern, mask);
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image,
+                         VkImageLayout layout, const VkClearColorValue *color,
+                         uint32_t rangeCount,
+                         const VkImageSubresourceRange *pRanges)
+{
+   VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(fd4vk_image, image, _image);
+   uint32_t pattern[4] = { 0 };
+   const uint32_t mask[4] = { ~0u, ~0u, ~0u, ~0u };
+
+   util_format_pack_rgba(image->layout.format, pattern, color->uint32, 1);
+   for (uint32_t i = 0; i < rangeCount; i++)
+      clear_subresources(cmd, image, &pRanges[i], image->layout.cpp, pattern,
+                         mask);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage _image,
+                                VkImageLayout layout,
+                                const VkClearDepthStencilValue *value,
+                                uint32_t rangeCount,
+                                const VkImageSubresourceRange *pRanges)
+{
+   VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(fd4vk_image, image, _image);
+   enum pipe_format format = image->layout.format;
+
+   for (uint32_t i = 0; i < rangeCount; i++) {
+      uint32_t pattern[4] = { 0 }, mask[4] = { 0 };
+      VkImageAspectFlags aspects = pRanges[i].aspectMask;
+
+      if (format == PIPE_FORMAT_Z16_UNORM) {
+         util_format_pack_z_float(format, pattern, &value->depth, 1);
+         mask[0] = 0xffff;
+      } else {
+         /* Z24S8: depth in the low 24 bits, stencil in the top byte */
+         if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
+            pattern[0] |= (uint32_t)(CLAMP(value->depth, 0.0f, 1.0f) *
+                                     0xffffff + 0.5f);
+            mask[0] |= 0x00ffffff;
+         }
+         if (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
+            pattern[0] |= (value->stencil & 0xff) << 24;
+            mask[0] |= 0xff000000;
+         }
+      }
+      clear_subresources(cmd, image, &pRanges[i], image->layout.cpp, pattern,
+                         mask);
    }
 }

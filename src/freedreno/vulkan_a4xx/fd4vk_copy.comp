@@ -1,30 +1,36 @@
 #version 450
-/* vkCmdCopyBuffer: each invocation writes one dword of the destination.
- * Offsets are bytes from the bound (64-byte aligned) buffer starts.
+/* Transfer copies: x is a dword of a destination row, y the row, z the
+ * layer. Offsets are bytes from the bound (64-byte aligned) buffer starts.
  */
 layout(local_size_x = 64) in;
 layout(set = 0, binding = 0) readonly buffer S { uint s[]; };
 layout(set = 0, binding = 1) buffer D { uint d[]; };
-layout(push_constant) uniform P { uint src_byte; uint dst_byte; uint size; };
+layout(push_constant) uniform P {
+	uint src_byte; uint dst_byte; uint row_bytes;
+	uint src_pitch; uint dst_pitch; uint src_layer; uint dst_layer;
+};
 
 void main()
 {
-	uint k = dst_byte / 4u + gl_GlobalInvocationID.x;
-	uint end = dst_byte + size;
+	uvec3 g = gl_GlobalInvocationID;
+	uint sbase = src_byte + g.y * src_pitch + g.z * src_layer;
+	uint dbase = dst_byte + g.y * dst_pitch + g.z * dst_layer;
+	uint k = dbase / 4u + g.x;
+	uint end = dbase + row_bytes;
 	if (k * 4u >= end)
 		return;
 
-	if (((src_byte | dst_byte | size) & 3u) == 0u) {
-		d[k] = s[(k * 4u - dst_byte + src_byte) / 4u];
+	if (((sbase | dbase | row_bytes) & 3u) == 0u) {
+		d[k] = s[(k * 4u - dbase + sbase) / 4u];
 		return;
 	}
 
 	uint value = 0u, mask = 0u;
 	for (uint j = 0u; j < 4u; j++) {
 		uint pos = k * 4u + j;
-		if (pos < dst_byte || pos >= end)
+		if (pos < dbase || pos >= end)
 			continue;
-		uint sp = pos - dst_byte + src_byte;
+		uint sp = pos - dbase + sbase;
 		uint byte = (s[sp / 4u] >> ((sp & 3u) * 8u)) & 0xffu;
 		value |= byte << (j * 8u);
 		mask |= 0xffu << (j * 8u);
