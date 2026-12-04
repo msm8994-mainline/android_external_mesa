@@ -47,6 +47,24 @@ byte_offset_to_address(struct ir3_context *ctx,
    }
 }
 
+/* The byte-offset source of an ssbo_ir3 intrinsic is in units of
+ * 1 << offset_shift; the address needs bytes.  The dword offset is the last
+ * source.
+ */
+static struct ir3_instruction *
+ssbo_byte_offset(struct ir3_context *ctx, nir_intrinsic_instr *intr,
+                 unsigned byte_src, struct ir3_instruction *offset)
+{
+   struct ir3_builder *b = &ctx->build;
+   unsigned shift = nir_intrinsic_offset_shift(intr);
+
+   if (!shift)
+      return ir3_get_src(ctx, &intr->src[byte_src])[0];
+
+   /* With a shift both offset sources hold the shifted value */
+   return ir3_SHL_B(b, offset, 0, create_immed(b, shift), 0);
+}
+
 /* src[] = { buffer_index, offset }. No const_index */
 static void
 emit_intrinsic_load_ssbo(struct ir3_context *ctx, nir_intrinsic_instr *intr,
@@ -57,8 +75,8 @@ emit_intrinsic_load_ssbo(struct ir3_context *ctx, nir_intrinsic_instr *intr,
 
    struct ir3_instruction *ssbo = ir3_ssbo_to_ibo(ctx, intr->src[0]);
 
-   byte_offset = ir3_get_src(ctx, &intr->src[1])[0];
    offset = ir3_get_src(ctx, &intr->src[2])[0];
+   byte_offset = ssbo_byte_offset(ctx, intr, 1, offset);
 
    /* src0 is uvec2(offset*4, 0), src1 is offset.. nir already *= 4: */
    src0 = byte_offset_to_address(ctx, &intr->src[0], byte_offset);
@@ -88,8 +106,8 @@ emit_intrinsic_store_ssbo(struct ir3_context *ctx, nir_intrinsic_instr *intr)
 
    struct ir3_instruction *ssbo = ir3_ssbo_to_ibo(ctx, intr->src[1]);
 
-   byte_offset = ir3_get_src(ctx, &intr->src[2])[0];
    offset = ir3_get_src(ctx, &intr->src[3])[0];
+   byte_offset = ssbo_byte_offset(ctx, intr, 2, offset);
 
    /* src0 is value, src1 is offset, src2 is uvec2(offset*4, 0)..
     * nir already *= 4:
@@ -172,8 +190,10 @@ emit_intrinsic_atomic_ssbo(struct ir3_context *ctx, nir_intrinsic_instr *intr)
 
    struct ir3_instruction *data = ir3_get_src(ctx, &intr->src[2])[0];
    /* 64b byte offset */
-   struct ir3_instruction *byte_offset =
-      byte_offset_to_address(ctx, &intr->src[0], ir3_get_src(ctx, &intr->src[1])[0]);
+   struct ir3_instruction *byte_offset = byte_offset_to_address(
+      ctx, &intr->src[0],
+      ssbo_byte_offset(ctx, intr, 1,
+                       ir3_get_src(ctx, &intr->src[nir_intrinsic_infos[intr->intrinsic].num_srcs - 1])[0]));
    /* dword offset for everything but cmpxchg */
    struct ir3_instruction *src3 = ir3_get_src(ctx, &intr->src[3])[0];
 
