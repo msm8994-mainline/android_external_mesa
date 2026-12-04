@@ -1,0 +1,767 @@
+/*
+ * Copyright © 2026 davigamer987
+ * SPDX-License-Identifier: MIT
+ *
+ * Vulkan driver for Adreno 4xx: storage-buffer descriptors and compute
+ * pipelines (SPIR-V -> NIR -> ir3), dispatched as the A4xx GL driver does
+ * (fd4_compute.c).
+ */
+
+#include "fd4vk_private.h"
+
+#include "util/half_float.h"
+#include "util/u_math.h"
+
+#include "a4xx.xml.h"
+#include "adreno_common.xml.h"
+#include "adreno_pm4.xml.h"
+
+#include "ir3/ir3_compiler.h"
+#include "ir3/ir3_nir.h"
+#include "ir3/ir3_shader.h"
+#include "nir/nir_builder.h"
+#include "spirv/nir_spirv.h"
+#include "vk_descriptor_set_layout.h"
+#include "vk_pipeline.h"
+#include "vk_pipeline_layout.h"
+
+/* Descriptor set layouts: storage buffers only */
+
+struct fd4vk_set_binding {
+   VkDescriptorType type;
+   uint32_t count;
+   uint32_t first; /* index of its first descriptor in the set */
+};
+
+struct fd4vk_set_layout {
+   struct vk_descriptor_set_layout vk;
+   uint32_t binding_count;
+   uint32_t descriptor_count;
+   struct fd4vk_set_binding bindings[];
+};
+
+struct fd4vk_descriptor {
+   struct fd_bo *bo;
+   uint32_t offset;
+   uint32_t range;
+};
+
+struct fd4vk_descriptor_set {
+   struct vk_object_base base;
+   struct list_head link; /* in its pool */
+   struct fd4vk_set_layout *layout;
+   struct fd4vk_descriptor descs[];
+};
+
+struct fd4vk_descriptor_pool {
+   struct vk_object_base base;
+   struct list_head sets;
+};
+
+struct fd4vk_pipeline {
+   struct vk_object_base base;
+   struct ir3_shader *shader;
+   struct ir3_shader_variant *v;
+   struct fd_bo *bo;
+   uint32_t local_size[3];
+   /* SSBO slot of each (set, binding); the slots of a binding's array
+    * elements follow it */
+   uint32_t slot_base[MESA_VK_MAX_DESCRIPTOR_SETS][32];
+   uint32_t ssbo_count;
+   uint32_t set_count;
+};
+
+VK_DEFINE_NONDISP_HANDLE_CASTS(fd4vk_set_layout, vk.base, VkDescriptorSetLayout,
+                               VK_OBJECT_TYPE_DESCRIPTOR_SET_LAYOUT)
+VK_DEFINE_NONDISP_HANDLE_CASTS(fd4vk_descriptor_set, base, VkDescriptorSet,
+                               VK_OBJECT_TYPE_DESCRIPTOR_SET)
+VK_DEFINE_NONDISP_HANDLE_CASTS(fd4vk_descriptor_pool, base, VkDescriptorPool,
+                               VK_OBJECT_TYPE_DESCRIPTOR_POOL)
+VK_DEFINE_NONDISP_HANDLE_CASTS(fd4vk_pipeline, base, VkPipeline,
+                               VK_OBJECT_TYPE_PIPELINE)
+
+static bool
+fd4vk_is_ssbo(VkDescriptorType type)
+{
+   return type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ||
+          type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+fd4vk_CreateDescriptorSetLayout(VkDevice _device,
+                                const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
+                                const VkAllocationCallbacks *pAllocator,
+                                VkDescriptorSetLayout *pSetLayout)
+{
+   VK_FROM_HANDLE(fd4vk_device, device, _device);
+   uint32_t n = 0;
+
+   for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++)
+      n = MAX2(n, pCreateInfo->pBindings[i].binding + 1);
+   if (n > 32)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   struct fd4vk_set_layout *layout = vk_descriptor_set_layout_zalloc(
+      &device->vk, sizeof(*layout) + n * sizeof(layout->bindings[0]),
+      pCreateInfo);
+   if (!layout)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   layout->binding_count = n;
+   for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
+      const VkDescriptorSetLayoutBinding *b = &pCreateInfo->pBindings[i];
+      layout->bindings[b->binding].type = b->descriptorType;
+      layout->bindings[b->binding].count = b->descriptorCount;
+   }
+   for (uint32_t i = 0; i < n; i++) {
+      layout->bindings[i].first = layout->descriptor_count;
+      layout->descriptor_count += layout->bindings[i].count;
+   }
+
+   *pSetLayout = fd4vk_set_layout_to_handle(layout);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_GetDescriptorSetLayoutSupport(VkDevice _device,
+                                    const VkDescriptorSetLayoutCreateInfo *pCreateInfo,
+                                    VkDescriptorSetLayoutSupport *pSupport)
+{
+   bool ok = true;
+   for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++)
+      ok &= fd4vk_is_ssbo(pCreateInfo->pBindings[i].descriptorType) &&
+            pCreateInfo->pBindings[i].binding < 32;
+   pSupport->supported = ok;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+fd4vk_CreateDescriptorPool(VkDevice _device,
+                           const VkDescriptorPoolCreateInfo *pCreateInfo,
+                           const VkAllocationCallbacks *pAllocator,
+                           VkDescriptorPool *pDescriptorPool)
+{
+   VK_FROM_HANDLE(fd4vk_device, device, _device);
+   struct fd4vk_descriptor_pool *pool =
+      vk_object_zalloc(&device->vk, pAllocator, sizeof(*pool),
+                       VK_OBJECT_TYPE_DESCRIPTOR_POOL);
+   if (!pool)
+      return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+
+   list_inithead(&pool->sets);
+   *pDescriptorPool = fd4vk_descriptor_pool_to_handle(pool);
+   return VK_SUCCESS;
+}
+
+static void
+fd4vk_set_free(struct fd4vk_device *device, struct fd4vk_descriptor_set *set)
+{
+   list_del(&set->link);
+   vk_descriptor_set_layout_unref(&device->vk, &set->layout->vk);
+   vk_object_free(&device->vk, NULL, set);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+fd4vk_ResetDescriptorPool(VkDevice _device, VkDescriptorPool descriptorPool,
+                          VkDescriptorPoolResetFlags flags)
+{
+   VK_FROM_HANDLE(fd4vk_device, device, _device);
+   VK_FROM_HANDLE(fd4vk_descriptor_pool, pool, descriptorPool);
+
+   list_for_each_entry_safe(struct fd4vk_descriptor_set, set, &pool->sets, link)
+      fd4vk_set_free(device, set);
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_DestroyDescriptorPool(VkDevice _device, VkDescriptorPool _pool,
+                            const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(fd4vk_device, device, _device);
+   VK_FROM_HANDLE(fd4vk_descriptor_pool, pool, _pool);
+
+   if (!pool)
+      return;
+   fd4vk_ResetDescriptorPool(_device, _pool, 0);
+   vk_object_free(&device->vk, pAllocator, pool);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+fd4vk_AllocateDescriptorSets(VkDevice _device,
+                             const VkDescriptorSetAllocateInfo *pAllocateInfo,
+                             VkDescriptorSet *pDescriptorSets)
+{
+   VK_FROM_HANDLE(fd4vk_device, device, _device);
+   VK_FROM_HANDLE(fd4vk_descriptor_pool, pool, pAllocateInfo->descriptorPool);
+
+   for (uint32_t i = 0; i < pAllocateInfo->descriptorSetCount; i++) {
+      VK_FROM_HANDLE(fd4vk_set_layout, layout, pAllocateInfo->pSetLayouts[i]);
+      struct fd4vk_descriptor_set *set = vk_object_zalloc(
+         &device->vk, NULL,
+         sizeof(*set) + layout->descriptor_count * sizeof(set->descs[0]),
+         VK_OBJECT_TYPE_DESCRIPTOR_SET);
+      if (!set) {
+         for (uint32_t j = 0; j < i; j++) {
+            VK_FROM_HANDLE(fd4vk_descriptor_set, s, pDescriptorSets[j]);
+            fd4vk_set_free(device, s);
+            pDescriptorSets[j] = VK_NULL_HANDLE;
+         }
+         return vk_error(device, VK_ERROR_OUT_OF_POOL_MEMORY);
+      }
+      set->layout = layout;
+      vk_descriptor_set_layout_ref(&layout->vk);
+      list_addtail(&set->link, &pool->sets);
+      pDescriptorSets[i] = fd4vk_descriptor_set_to_handle(set);
+   }
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+fd4vk_FreeDescriptorSets(VkDevice _device, VkDescriptorPool descriptorPool,
+                         uint32_t count, const VkDescriptorSet *pDescriptorSets)
+{
+   VK_FROM_HANDLE(fd4vk_device, device, _device);
+
+   for (uint32_t i = 0; i < count; i++) {
+      VK_FROM_HANDLE(fd4vk_descriptor_set, set, pDescriptorSets[i]);
+      if (set)
+         fd4vk_set_free(device, set);
+   }
+   return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_UpdateDescriptorSets(VkDevice _device, uint32_t writeCount,
+                           const VkWriteDescriptorSet *pWrites,
+                           uint32_t copyCount,
+                           const VkCopyDescriptorSet *pCopies)
+{
+   for (uint32_t i = 0; i < writeCount; i++) {
+      const VkWriteDescriptorSet *w = &pWrites[i];
+      VK_FROM_HANDLE(fd4vk_descriptor_set, set, w->dstSet);
+      uint32_t binding = w->dstBinding, elem = w->dstArrayElement;
+
+      for (uint32_t j = 0; j < w->descriptorCount; j++) {
+         /* Overflow into the following bindings, as the spec allows */
+         while (elem >= set->layout->bindings[binding].count) {
+            elem -= set->layout->bindings[binding].count;
+            binding++;
+         }
+         if (!fd4vk_is_ssbo(w->descriptorType))
+            continue;
+
+         const VkDescriptorBufferInfo *bi = &w->pBufferInfo[j];
+         VK_FROM_HANDLE(fd4vk_buffer, buffer, bi->buffer);
+         struct fd4vk_descriptor *d =
+            &set->descs[set->layout->bindings[binding].first + elem];
+         d->bo = buffer ? buffer->mem->bo : NULL;
+         d->offset = buffer ? buffer->offset + bi->offset : 0;
+         d->range = buffer ? vk_buffer_range(&buffer->vk, bi->offset,
+                                             bi->range) : 0;
+         elem++;
+      }
+   }
+
+   for (uint32_t i = 0; i < copyCount; i++) {
+      const VkCopyDescriptorSet *c = &pCopies[i];
+      VK_FROM_HANDLE(fd4vk_descriptor_set, src, c->srcSet);
+      VK_FROM_HANDLE(fd4vk_descriptor_set, dst, c->dstSet);
+      uint32_t s = src->layout->bindings[c->srcBinding].first +
+                   c->srcArrayElement;
+      uint32_t d = dst->layout->bindings[c->dstBinding].first +
+                   c->dstArrayElement;
+      memcpy(&dst->descs[d], &src->descs[s],
+             c->descriptorCount * sizeof(dst->descs[0]));
+   }
+}
+
+/* SPIR-V to ir3 */
+
+struct lower_desc_state {
+   struct fd4vk_pipeline *pipeline;
+};
+
+/* vulkan_resource_index(set, binding, index) -> vec2(SSBO slot, 0) */
+static bool
+lower_descriptor_intrin(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   struct fd4vk_pipeline *pipeline = data;
+
+   switch (intr->intrinsic) {
+   case nir_intrinsic_vulkan_resource_index: {
+      b->cursor = nir_before_instr(&intr->instr);
+      uint32_t set = nir_intrinsic_desc_set(intr);
+      uint32_t binding = nir_intrinsic_binding(intr);
+      nir_def *slot = nir_iadd_imm(b, intr->src[0].ssa,
+                                   pipeline->slot_base[set][binding]);
+      nir_def_replace(&intr->def, nir_vec2(b, slot, nir_imm_int(b, 0)));
+      return true;
+   }
+   case nir_intrinsic_load_global_invocation_id: {
+      /* ir3 on A4xx has no global ID: workgroup ID * size + local ID */
+      b->cursor = nir_before_instr(&intr->instr);
+      const uint16_t *wg = b->shader->info.workgroup_size;
+      nir_def *size = nir_imm_ivec3(b, wg[0], wg[1], wg[2]);
+      nir_def *id = nir_iadd(
+         b, nir_imul(b, nir_load_workgroup_id(b), size),
+         nir_load_local_invocation_id(b));
+      nir_def_replace(&intr->def, nir_u2uN(b, id, intr->def.bit_size));
+      return true;
+   }
+   case nir_intrinsic_load_base_workgroup_id:
+   case nir_intrinsic_load_base_global_invocation_id:
+      /* vkCmdDispatchBase offsets go into HLSQ_CL_NDRANGE instead */
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def_replace(&intr->def, nir_imm_zero(b, 3, intr->def.bit_size));
+      return true;
+   case nir_intrinsic_load_vulkan_descriptor:
+      b->cursor = nir_before_instr(&intr->instr);
+      nir_def_replace(&intr->def, intr->src[0].ssa);
+      return true;
+   default:
+      return false;
+   }
+}
+
+static void
+shared_var_info(const struct glsl_type *type, unsigned *size, unsigned *align)
+{
+   uint32_t comp_size =
+      glsl_type_is_boolean(type) ? 4 : glsl_get_bit_size(type) / 8;
+   unsigned length = glsl_get_vector_elements(type);
+   *size = comp_size * length;
+   *align = comp_size;
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL
+fd4vk_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
+                             uint32_t count,
+                             const VkComputePipelineCreateInfo *pCreateInfos,
+                             const VkAllocationCallbacks *pAllocator,
+                             VkPipeline *pPipelines)
+{
+   VK_FROM_HANDLE(fd4vk_device, device, _device);
+   struct ir3_compiler *compiler = device->pdev->compiler;
+   VkResult result = VK_SUCCESS;
+
+   for (uint32_t i = 0; i < count; i++)
+      pPipelines[i] = VK_NULL_HANDLE;
+
+   for (uint32_t i = 0; i < count; i++) {
+      const VkComputePipelineCreateInfo *ci = &pCreateInfos[i];
+      VK_FROM_HANDLE(vk_pipeline_layout, layout, ci->layout);
+
+      struct fd4vk_pipeline *pipeline =
+         vk_object_zalloc(&device->vk, pAllocator, sizeof(*pipeline),
+                          VK_OBJECT_TYPE_PIPELINE);
+      if (!pipeline) {
+         result = vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
+         break;
+      }
+
+      /* SSBO slots: the storage buffers of each set in order */
+      uint32_t slot = 0;
+      pipeline->set_count = layout->set_count;
+      for (uint32_t s = 0; s < layout->set_count; s++) {
+         struct fd4vk_set_layout *sl = container_of(
+            layout->set_layouts[s], struct fd4vk_set_layout, vk);
+         if (!layout->set_layouts[s])
+            continue;
+         for (uint32_t b = 0; b < sl->binding_count; b++) {
+            pipeline->slot_base[s][b] = slot;
+            if (fd4vk_is_ssbo(sl->bindings[b].type))
+               slot += sl->bindings[b].count;
+         }
+      }
+      pipeline->ssbo_count = slot;
+
+      const struct spirv_to_nir_options spirv_options = {
+         .environment = NIR_SPIRV_VULKAN,
+         .ubo_addr_format = nir_address_format_32bit_index_offset,
+         .ssbo_addr_format = nir_address_format_32bit_index_offset,
+         .phys_ssbo_addr_format = nir_address_format_64bit_global,
+         .push_const_addr_format = nir_address_format_logical,
+         .shared_addr_format = nir_address_format_32bit_offset,
+      };
+
+      nir_shader *nir;
+      result = vk_pipeline_shader_stage_to_nir(
+         &device->vk, 0, &ci->stage, &spirv_options,
+         ir3_get_compiler_options(compiler), NULL, &nir);
+      if (result != VK_SUCCESS) {
+         vk_object_free(&device->vk, pAllocator, pipeline);
+         break;
+      }
+
+      NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+      NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
+               shared_var_info);
+      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
+               nir_address_format_32bit_offset);
+      NIR_PASS(_, nir, nir_lower_system_values);
+      NIR_PASS(_, nir, nir_lower_compute_system_values, NULL);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_descriptor_intrin,
+               nir_metadata_control_flow, pipeline);
+      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo,
+               nir_address_format_32bit_index_offset);
+
+      for (int c = 0; c < 3; c++)
+         pipeline->local_size[c] = nir->info.workgroup_size[c];
+      unsigned shared_size = nir->info.shared_size;
+
+      struct ir3_shader_nir_options nir_options = { 0 };
+      ir3_finalize_nir(compiler, &nir_options, nir);
+
+      const struct ir3_shader_options options = {
+         .api_wavesize = IR3_SINGLE_OR_DOUBLE,
+         .real_wavesize = IR3_SINGLE_OR_DOUBLE,
+      };
+      pipeline->shader = ir3_shader_from_nir(compiler, nir, &options, NULL);
+      pipeline->shader->cs.req_local_mem = shared_size;
+
+      struct ir3_shader_key key = { 0 };
+      bool created;
+      pipeline->v = ir3_shader_get_variant(pipeline->shader, &key, false,
+                                           false, &created);
+      if (!pipeline->v) {
+         ir3_shader_destroy(pipeline->shader);
+         vk_object_free(&device->vk, pAllocator, pipeline);
+         result = vk_error(device, VK_ERROR_UNKNOWN);
+         break;
+      }
+
+      pipeline->bo = fd_bo_new(device->dev, pipeline->v->info.size,
+                               FD_BO_GPUREADONLY, "vk compute shader");
+      memcpy(fd_bo_map(pipeline->bo), pipeline->v->bin,
+             pipeline->v->info.size);
+
+      pPipelines[i] = fd4vk_pipeline_to_handle(pipeline);
+   }
+
+   return result;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_DestroyPipeline(VkDevice _device, VkPipeline _pipeline,
+                      const VkAllocationCallbacks *pAllocator)
+{
+   VK_FROM_HANDLE(fd4vk_device, device, _device);
+   VK_FROM_HANDLE(fd4vk_pipeline, pipeline, _pipeline);
+
+   if (!pipeline)
+      return;
+   fd_bo_del(pipeline->bo);
+   ir3_shader_destroy(pipeline->shader);
+   vk_object_free(&device->vk, pAllocator, pipeline);
+}
+
+/* Command buffer state for compute */
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_CmdBindPipeline(VkCommandBuffer commandBuffer,
+                      VkPipelineBindPoint pipelineBindPoint,
+                      VkPipeline _pipeline)
+{
+   VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(fd4vk_pipeline, pipeline, _pipeline);
+
+   if (pipelineBindPoint == VK_PIPELINE_BIND_POINT_COMPUTE)
+      cmd->compute.pipeline = pipeline;
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_CmdBindDescriptorSets(VkCommandBuffer commandBuffer,
+                            VkPipelineBindPoint pipelineBindPoint,
+                            VkPipelineLayout layout, uint32_t firstSet,
+                            uint32_t setCount,
+                            const VkDescriptorSet *pDescriptorSets,
+                            uint32_t dynamicOffsetCount,
+                            const uint32_t *pDynamicOffsets)
+{
+   VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+   uint32_t dyn = 0;
+
+   if (pipelineBindPoint != VK_PIPELINE_BIND_POINT_COMPUTE)
+      return;
+
+   for (uint32_t i = 0; i < setCount; i++) {
+      VK_FROM_HANDLE(fd4vk_descriptor_set, set, pDescriptorSets[i]);
+      uint32_t s = firstSet + i;
+
+      cmd->compute.sets[s] = set;
+      memset(cmd->compute.dyn_offsets[s], 0,
+             sizeof(cmd->compute.dyn_offsets[s]));
+      for (uint32_t b = 0; set && b < set->layout->binding_count; b++) {
+         const struct fd4vk_set_binding *sb = &set->layout->bindings[b];
+         if (sb->type != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
+            continue;
+         for (uint32_t e = 0; e < sb->count && dyn < dynamicOffsetCount; e++)
+            cmd->compute.dyn_offsets[s][sb->first + e] = pDynamicOffsets[dyn++];
+      }
+   }
+}
+
+/* A4xx state that is not otherwise programmed, as fd4_emit_restore() */
+static void
+emit_restore(struct fd_ringbuffer *ring)
+{
+   OUT_PKT0(ring, REG_A4XX_RBBM_PERFCTR_CTL, 1);
+   OUT_RING(ring, 0x00000001);
+   OUT_PKT0(ring, REG_A4XX_GRAS_DEBUG_ECO_CONTROL, 1);
+   OUT_RING(ring, 0x00000000);
+   OUT_PKT0(ring, REG_A4XX_SP_MODE_CONTROL, 1);
+   OUT_RING(ring, 0x0000001e);
+   OUT_PKT0(ring, REG_A4XX_TPL1_TP_MODE_CONTROL, 1);
+   OUT_RING(ring, 0x0000003a);
+   OUT_PKT0(ring, REG_A4XX_UNKNOWN_0D01, 1);
+   OUT_RING(ring, 0x00000001);
+   OUT_PKT0(ring, REG_A4XX_UNKNOWN_0E42, 1);
+   OUT_RING(ring, 0x00000000);
+   OUT_PKT0(ring, REG_A4XX_UCHE_CACHE_WAYS_VFD, 1);
+   OUT_RING(ring, 0x00000007);
+   OUT_PKT0(ring, REG_A4XX_UCHE_CACHE_MODE_CONTROL, 1);
+   OUT_RING(ring, 0x00000000);
+   OUT_PKT0(ring, REG_A4XX_UCHE_INVALIDATE0, 2);
+   OUT_RING(ring, 0x00000000);
+   OUT_RING(ring, 0x00000012);
+   OUT_PKT0(ring, REG_A4XX_HLSQ_MODE_CONTROL, 1);
+   OUT_RING(ring, 0x00000003);
+   OUT_PKT0(ring, REG_A4XX_UNKNOWN_0CC5, 1);
+   OUT_RING(ring, 0x00000006);
+   OUT_PKT0(ring, REG_A4XX_UNKNOWN_0CC6, 1);
+   OUT_RING(ring, 0x00000000);
+   OUT_PKT0(ring, REG_A4XX_UNKNOWN_0EC2, 1);
+   OUT_RING(ring, 0x00040000);
+   OUT_PKT0(ring, REG_A4XX_UNKNOWN_2001, 1);
+   OUT_RING(ring, 0x00000000);
+   OUT_PKT3(ring, CP_INVALIDATE_STATE, 1);
+   OUT_RING(ring, 0x00001000);
+   OUT_PKT0(ring, REG_A4XX_UNKNOWN_20EF, 1);
+   OUT_RING(ring, 0x00000000);
+   OUT_PKT0(ring, REG_A4XX_TPL1_TP_TEX_OFFSET, 1);
+   OUT_RING(ring, 0x00000000);
+   OUT_PKT0(ring, REG_A4XX_TPL1_TP_TEX_COUNT, 1);
+   OUT_RING(ring, A4XX_TPL1_TP_TEX_COUNT_VS(16));
+   OUT_PKT0(ring, REG_A4XX_TPL1_TP_FS_TEX_COUNT, 1);
+   OUT_RING(ring, 16);
+   OUT_PKT3(ring, CP_SET_DRAW_STATE, 2);
+   OUT_RING(ring, CP_SET_DRAW_STATE__0_COUNT(0) |
+                     CP_SET_DRAW_STATE__0_DISABLE_ALL_GROUPS |
+                     CP_SET_DRAW_STATE__0_GROUP_ID(0));
+   OUT_RING(ring, CP_SET_DRAW_STATE__1_ADDR_LO(0));
+}
+
+/* As cs_program_emit() in fd4_compute.c */
+static void
+emit_cs_program(struct fd_ringbuffer *ring, struct fd4vk_pipeline *pipeline)
+{
+   const struct ir3_shader_variant *v = pipeline->v;
+   const struct ir3_info *i = &v->info;
+   enum a3xx_threadsize thrsz = i->double_threadsize ? FOUR_QUADS : TWO_QUADS;
+
+   OUT_PKT0(ring, REG_A4XX_SP_SP_CTRL_REG, 1);
+   OUT_RING(ring, 0x00860010);
+
+   OUT_PKT0(ring, REG_A4XX_HLSQ_CONTROL_0_REG, 1);
+   OUT_RING(ring, A4XX_HLSQ_CONTROL_0_REG_FSTHREADSIZE(TWO_QUADS) |
+                     A4XX_HLSQ_CONTROL_0_REG_SINGLECONTEXT | 0x000001a0);
+
+   OUT_PKT0(ring, REG_A4XX_SP_CS_CTRL_REG0, 1);
+   OUT_RING(ring, A4XX_SP_CS_CTRL_REG0_THREADSIZE(thrsz) |
+                     A4XX_SP_CS_CTRL_REG0_SUPERTHREADMODE |
+                     A4XX_SP_CS_CTRL_REG0_HALFREGFOOTPRINT(i->max_half_reg + 1) |
+                     A4XX_SP_CS_CTRL_REG0_FULLREGFOOTPRINT(i->max_reg + 1));
+
+   OUT_PKT0(ring, REG_A4XX_HLSQ_UPDATE_CONTROL, 1);
+   OUT_RING(ring, 0x00000038);
+
+   OUT_PKT0(ring, REG_A4XX_HLSQ_CS_CONTROL_REG, 1);
+   OUT_RING(ring, A4XX_HLSQ_CS_CONTROL_REG_CONSTOBJECTOFFSET(0) |
+                     A4XX_HLSQ_CS_CONTROL_REG_SHADEROBJOFFSET(0) |
+                     A4XX_HLSQ_CS_CONTROL_REG_ENABLED |
+                     A4XX_HLSQ_CS_CONTROL_REG_INSTRLENGTH(1) |
+                     COND(v->has_ssbo, A4XX_HLSQ_CS_CONTROL_REG_SSBO_ENABLE) |
+                     A4XX_HLSQ_CS_CONTROL_REG_CONSTLENGTH(v->constlen / 4));
+
+   uint32_t dp = ir3_const_state(v)->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS]
+                    .offset_vec4 * 4;
+   uint32_t local_invocation_id =
+      ir3_find_sysval_regid(v, SYSTEM_VALUE_LOCAL_INVOCATION_ID);
+   uint32_t work_group_id = dp + IR3_DP_CS(workgroup_id_x);
+   uint32_t num_wg_id = dp + IR3_DP_CS(num_work_groups_x);
+   uint32_t local_group_size_id = dp + IR3_DP_CS(local_group_size_x);
+   uint32_t work_dim_id = dp + IR3_DP_CS(work_dim);
+   uint32_t unused_id = dp + IR3_DP_CS(base_group_x);
+
+   OUT_PKT0(ring, REG_A4XX_HLSQ_CL_CONTROL_0, 2);
+   OUT_RING(ring, A4XX_HLSQ_CL_CONTROL_0_WGIDCONSTID(work_group_id) |
+                     A4XX_HLSQ_CL_CONTROL_0_KERNELDIMCONSTID(work_dim_id) |
+                     A4XX_HLSQ_CL_CONTROL_0_LOCALIDREGID(local_invocation_id));
+   OUT_RING(ring, A4XX_HLSQ_CL_CONTROL_1_UNK0CONSTID(unused_id) |
+                     A4XX_HLSQ_CL_CONTROL_1_WORKGROUPSIZECONSTID(local_group_size_id));
+
+   OUT_PKT0(ring, REG_A4XX_HLSQ_CL_KERNEL_CONST, 1);
+   OUT_RING(ring, A4XX_HLSQ_CL_KERNEL_CONST_UNK0CONSTID(unused_id) |
+                     A4XX_HLSQ_CL_KERNEL_CONST_NUMWGCONSTID(num_wg_id));
+
+   OUT_PKT0(ring, REG_A4XX_HLSQ_CL_WG_OFFSET, 1);
+   OUT_RING(ring, A4XX_HLSQ_CL_WG_OFFSET_UNK0CONSTID(unused_id));
+
+   OUT_PKT0(ring, REG_A4XX_HLSQ_MODE_CONTROL, 1);
+   OUT_RING(ring, 0x00000003);
+
+   OUT_PKT0(ring, REG_A4XX_HLSQ_UPDATE_CONTROL, 1);
+   OUT_RING(ring, 0x00000000);
+
+   OUT_PKT0(ring, REG_A4XX_SP_CS_OBJ_START, 1);
+   OUT_RELOC(ring, pipeline->bo, 0, 0, 0);
+
+   OUT_PKT0(ring, REG_A4XX_SP_CS_LENGTH_REG, 1);
+   OUT_RING(ring, v->instrlen);
+
+   /* Preload the instructions, as fd4_emit_shader() does */
+   if (v->instrlen <= 32) {
+      OUT_PKT3(ring, CP_LOAD_STATE4, 2);
+      OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(0) |
+                        CP_LOAD_STATE4_0_STATE_SRC(SS4_INDIRECT) |
+                        CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_SHADER) |
+                        CP_LOAD_STATE4_0_NUM_UNIT(v->instrlen));
+      OUT_RELOC(ring, pipeline->bo, 0,
+                CP_LOAD_STATE4_1_STATE_TYPE(ST4_SHADER), 0);
+   }
+}
+
+static void
+emit_immediates(struct fd_ringbuffer *ring, const struct ir3_shader_variant *v)
+{
+   const struct ir3_const_state *cs = ir3_const_state(v);
+   uint32_t base = cs->allocs.max_const_offset_vec4;
+   int size = DIV_ROUND_UP(v->imm_state.count, 4);
+
+   size = MIN2(size + base, v->constlen) - base;
+   if (size <= 0)
+      return;
+
+   base *= 4;
+   size *= 4;
+   OUT_PKT3(ring, CP_LOAD_STATE4, 2 + size);
+   OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(base / 4) |
+                     CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+                     CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_SHADER) |
+                     CP_LOAD_STATE4_0_NUM_UNIT(size / 4));
+   OUT_RING(ring, CP_LOAD_STATE4_1_EXT_SRC_ADDR(0) |
+                     CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS));
+   for (int i = 0; i < size; i++)
+      OUT_RING(ring, i < (int)v->imm_state.count ? v->imm_state.values[i] : 0);
+}
+
+/* As emit_ssbos() in fd4_emit.c */
+static void
+emit_ssbos(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
+           struct fd4vk_pipeline *pipeline)
+{
+   uint32_t count = pipeline->ssbo_count;
+   struct fd4vk_descriptor descs[64] = { 0 };
+
+   if (!count)
+      return;
+   count = MIN2(count, ARRAY_SIZE(descs));
+
+   for (uint32_t s = 0; s < pipeline->set_count; s++) {
+      struct fd4vk_descriptor_set *set = cmd->compute.sets[s];
+      if (!set)
+         continue;
+      for (uint32_t b = 0; b < set->layout->binding_count; b++) {
+         const struct fd4vk_set_binding *sb = &set->layout->bindings[b];
+         if (!fd4vk_is_ssbo(sb->type))
+            continue;
+         for (uint32_t e = 0; e < sb->count; e++) {
+            uint32_t slot = pipeline->slot_base[s][b] + e;
+            if (slot >= count)
+               continue;
+            descs[slot] = set->descs[sb->first + e];
+            descs[slot].offset += cmd->compute.dyn_offsets[s][sb->first + e];
+         }
+      }
+   }
+
+   OUT_PKT3(ring, CP_LOAD_STATE4, 2 + 4 * count);
+   OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(0) |
+                     CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+                     CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_SSBO) |
+                     CP_LOAD_STATE4_0_NUM_UNIT(count));
+   OUT_RING(ring, CP_LOAD_STATE4_1_STATE_TYPE(0) |
+                     CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
+   for (uint32_t i = 0; i < count; i++) {
+      if (descs[i].bo)
+         OUT_RELOC(ring, descs[i].bo, descs[i].offset, 0, 0);
+      else
+         OUT_RING(ring, 0);
+      OUT_RING(ring, 0);
+      OUT_RING(ring, 0);
+      /* 32-bit elements: without CPP the SP addresses bytes */
+      OUT_RING(ring, A4XX_SSBO_0_3_CPP(4));
+   }
+
+   OUT_PKT3(ring, CP_LOAD_STATE4, 2 + 2 * count);
+   OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(0) |
+                     CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+                     CP_LOAD_STATE4_0_STATE_BLOCK(SB4_CS_SSBO) |
+                     CP_LOAD_STATE4_0_NUM_UNIT(count));
+   OUT_RING(ring, CP_LOAD_STATE4_1_STATE_TYPE(1) |
+                     CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
+   for (uint32_t i = 0; i < count; i++) {
+      uint32_t sz = descs[i].range / 4;
+      OUT_RING(ring, A4XX_SSBO_1_0_CPP(4) | A4XX_SSBO_1_0_FMT(RB4_R32_UINT) |
+                        A4XX_SSBO_1_0_WIDTH(sz));
+      OUT_RING(ring, A4XX_SSBO_1_1_HEIGHT(sz >> 16));
+   }
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_CmdDispatchBase(VkCommandBuffer commandBuffer, uint32_t baseX,
+                      uint32_t baseY, uint32_t baseZ, uint32_t x, uint32_t y,
+                      uint32_t z)
+{
+   VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+   struct fd4vk_pipeline *pipeline = cmd->compute.pipeline;
+
+   if (!pipeline || !x || !y || !z)
+      return;
+
+   struct fd_ringbuffer *ring = fd4vk_cs_reserve(
+      cmd, 512 + 4 * pipeline->v->imm_state.count + 6 * pipeline->ssbo_count);
+   if (!ring)
+      return;
+
+   if (!cmd->restored) {
+      emit_restore(ring);
+      cmd->restored = true;
+   }
+
+   emit_cs_program(ring, pipeline);
+
+   OUT_PKT0(ring, REG_A4XX_TPL1_TP_FS_TEX_COUNT, 1);
+   OUT_RING(ring, A4XX_TPL1_TP_FS_TEX_COUNT_CS(0));
+
+   emit_ssbos(cmd, ring, pipeline);
+   emit_immediates(ring, pipeline->v);
+
+   const uint32_t *ls = pipeline->local_size;
+   OUT_PKT0(ring, REG_A4XX_HLSQ_CL_NDRANGE_0, 7);
+   OUT_RING(ring, A4XX_HLSQ_CL_NDRANGE_0_KERNELDIM(3) |
+                     A4XX_HLSQ_CL_NDRANGE_0_LOCALSIZEX(ls[0] - 1) |
+                     A4XX_HLSQ_CL_NDRANGE_0_LOCALSIZEY(ls[1] - 1) |
+                     A4XX_HLSQ_CL_NDRANGE_0_LOCALSIZEZ(ls[2] - 1));
+   OUT_RING(ring, A4XX_HLSQ_CL_NDRANGE_1_SIZE_X(ls[0] * x));
+   OUT_RING(ring, ls[0] * baseX);
+   OUT_RING(ring, A4XX_HLSQ_CL_NDRANGE_3_SIZE_Y(ls[1] * y));
+   OUT_RING(ring, ls[1] * baseY);
+   OUT_RING(ring, A4XX_HLSQ_CL_NDRANGE_5_SIZE_Z(ls[2] * z));
+   OUT_RING(ring, ls[2] * baseZ);
+
+   OUT_PKT3(ring, CP_EXEC_CS, 4);
+   OUT_RING(ring, 0x00000000);
+   OUT_RING(ring, CP_EXEC_CS_1_NGROUPS_X(x));
+   OUT_RING(ring, CP_EXEC_CS_2_NGROUPS_Y(y));
+   OUT_RING(ring, CP_EXEC_CS_3_NGROUPS_Z(z));
+}

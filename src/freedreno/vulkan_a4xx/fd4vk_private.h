@@ -34,6 +34,10 @@
 /* Size of each command stream chunk of a command buffer */
 #define FD4VK_CS_CHUNK (16 * 1024)
 
+struct ir3_compiler;
+struct fd4vk_pipeline;
+struct fd4vk_descriptor_set;
+
 struct fd4vk_instance {
    struct vk_instance vk;
 };
@@ -46,6 +50,8 @@ struct fd4vk_physical_device {
    struct fd_dev_id dev_id;
    uint64_t gmem_size;
    uint64_t heap_size;
+
+   struct ir3_compiler *compiler;
 
    struct vk_sync_type syncobj_type;
    const struct vk_sync_type *sync_types[2];
@@ -86,6 +92,13 @@ struct fd4vk_cmd_buffer {
    struct fd4vk_device *device;
    struct list_head chunks; /* fd4vk_cs_chunk */
    struct fd_ringbuffer *ring; /* the last chunk's ring */
+   bool restored; /* A4xx default state emitted */
+
+   struct {
+      struct fd4vk_pipeline *pipeline;
+      struct fd4vk_descriptor_set *sets[MESA_VK_MAX_DESCRIPTOR_SETS];
+      uint32_t dyn_offsets[MESA_VK_MAX_DESCRIPTOR_SETS][64];
+   } compute;
 };
 
 VK_DEFINE_HANDLE_CASTS(fd4vk_instance, vk.base, VkInstance,
@@ -105,6 +118,9 @@ extern const struct vk_command_buffer_ops fd4vk_cmd_buffer_ops;
 
 VkResult fd4vk_queue_submit(struct vk_queue *vk_queue,
                             struct vk_queue_submit *submit);
+
+struct fd_ringbuffer *fd4vk_cs_reserve(struct fd4vk_cmd_buffer *cmd,
+                                       uint32_t dwords);
 
 void fd4vk_cmd_buffer_emit_ibs(struct fd4vk_cmd_buffer *cmd,
                                struct fd_ringbuffer *primary);

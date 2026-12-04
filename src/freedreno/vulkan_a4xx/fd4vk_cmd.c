@@ -36,7 +36,7 @@ fd4vk_cs_new_chunk(struct fd4vk_cmd_buffer *cmd)
 }
 
 /* Room for @dwords more dwords in the current chunk, else a new chunk */
-static struct fd_ringbuffer *
+struct fd_ringbuffer *
 fd4vk_cs_reserve(struct fd4vk_cmd_buffer *cmd, uint32_t dwords)
 {
    if (cmd->ring &&
@@ -149,6 +149,8 @@ fd4vk_BeginCommandBuffer(VkCommandBuffer commandBuffer,
 
    vk_command_buffer_reset(&cmd->vk);
    fd4vk_cs_free(cmd);
+   cmd->restored = false;
+   memset(&cmd->compute, 0, sizeof(cmd->compute));
    vk_command_buffer_begin(&cmd->vk, pBeginInfo);
    return VK_SUCCESS;
 }
@@ -257,6 +259,9 @@ fd4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          fd4vk_cmd_buffer_emit_ibs(cmd, primary);
       }
 
+      /* Write shader results back to memory before the fence */
+      OUT_PKT3(primary, CP_EVENT_WRITE, 1);
+      OUT_RING(primary, CACHE_FLUSH);
       OUT_PKT3(primary, CP_WAIT_FOR_IDLE, 1);
       OUT_RING(primary, 0);
 

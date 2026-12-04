@@ -15,6 +15,7 @@
 #include "fd4vk_private.h"
 
 #include "vk_drm_syncobj.h"
+#include "ir3/ir3_compiler.h"
 #include "util/os_misc.h"
 
 static const struct vk_instance_extension_table fd4vk_instance_extensions = {
@@ -302,6 +303,16 @@ fd4vk_physical_device_try_create(struct vk_instance *vk_instance,
    /* Leave a quarter to the rest of the system */
    pdev->heap_size = total * 3 / 4;
 
+   const struct ir3_compiler_options compiler_options = { 0 };
+   pdev->compiler = ir3_compiler_create(dev, &pdev->dev_id,
+                                        fd_dev_info_raw(&pdev->dev_id),
+                                        &compiler_options);
+   if (!pdev->compiler) {
+      fd_device_del(dev);
+      vk_free(&instance->vk.alloc, pdev);
+      return VK_ERROR_INCOMPATIBLE_DRIVER;
+   }
+
    pdev->syncobj_type = vk_drm_syncobj_get_type(pdev->fd);
    pdev->sync_types[0] = &pdev->syncobj_type;
    pdev->sync_types[1] = NULL;
@@ -338,6 +349,7 @@ fd4vk_physical_device_destroy(struct vk_physical_device *vk_pdev)
       container_of(vk_pdev, struct fd4vk_physical_device, vk);
 
    vk_physical_device_finish(&pdev->vk);
+   ir3_compiler_destroy(pdev->compiler);
    fd_device_del(pdev->dev);
    vk_free(&pdev->vk.instance->alloc, pdev);
 }
