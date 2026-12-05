@@ -258,6 +258,14 @@ fd4vk_GetPhysicalDeviceImageFormatProperties2(
    }
    p->maxMipLevels = util_logbase2(max) + 1;
    p->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+   /* 4x MSAA in GMEM: 2D, optimal, renderable, no cube */
+   if (info->type == VK_IMAGE_TYPE_2D &&
+       info->tiling == VK_IMAGE_TILING_OPTIMAL &&
+       !(info->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
+       (f & (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
+             VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT)) &&
+       !(info->usage & VK_IMAGE_USAGE_STORAGE_BIT))
+      p->sampleCounts |= VK_SAMPLE_COUNT_4_BIT;
    p->maxResourceSize = 1ull << 31;
 
    const VkPhysicalDeviceExternalImageFormatInfo *ext_info =
@@ -300,10 +308,12 @@ fd4vk_image_layout(struct fd4vk_image *image)
    l->width0 = width;
    l->height0 = height;
    l->depth0 = depth;
-   l->cpp = util_format_get_blocksize(format);
+   /* Multisampled: the samples of a pixel side by side, as GMEM stores
+    * them (freedreno: layout cpp *= nr_samples) */
+   l->cpp = util_format_get_blocksize(format) * image->vk.samples;
    l->cpp_shift = ffs(util_next_power_of_two(l->cpp)) - 1;
    l->mip_levels = image->vk.mip_levels;
-   l->nr_samples = 1;
+   l->nr_samples = image->vk.samples;
 
    if (image->vk.image_type == VK_IMAGE_TYPE_3D) {
       l->layer_first = false;
@@ -575,7 +585,9 @@ fd4vk_image_view_init(struct fd4vk_image_view *view, struct fd4vk_image *image,
                   A4XX_TEX_CONST_0_FMT(fd4_pipe2tex(tex_format)) |
                   A4XX_TEX_CONST_0_MIPLVLS(levels - 1) | swiz |
                   COND(util_format_is_srgb(format), A4XX_TEX_CONST_0_SRGB);
-   view->tex[1] = A4XX_TEX_CONST_1_WIDTH(u_minify(image->vk.extent.width, lvl)) |
+   /* multisampled: 4x as wide, a texel per sample */
+   view->tex[1] = A4XX_TEX_CONST_1_WIDTH(u_minify(image->vk.extent.width, lvl) *
+                                         image->vk.samples) |
                   A4XX_TEX_CONST_1_HEIGHT(u_minify(image->vk.extent.height, lvl));
    view->tex[2] = A4XX_TEX_CONST_2_PITCHALIGN(l->pitchalign - 5) |
                   A4XX_TEX_CONST_2_PITCH(fdl_pitch(l, lvl));

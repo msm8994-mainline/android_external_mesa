@@ -21,6 +21,24 @@
 /* Shaders */
 
 /* gl_ViewIndex: c0.x, set per view by the tile code */
+/* MSAA register encodings, from the blob (A4xContext::ValidateMsaaState,
+ * A4xBltDevice::HwExecStore): one sample value (0 1x, 1 2x, 2 4x) goes into
+ * GRAS_SC_CONTROL bits 8-10, RB_MSAA_CONTROL bits 14-15, RB_RENDER_CONTROL2
+ * bits 8-10, 0x2382 bits 0-2 and RB_COPY_CONTROL bits 0-1, and all of them
+ * must agree or the GPU hangs. */
+static uint32_t
+msaa_value(uint32_t samples)
+{
+   return samples >= 4 ? 2 : samples == 2 ? 1 : 0;
+}
+
+static uint32_t
+gras_sc_msaa(uint32_t m)
+{
+   return m ? (m << 8) : A4XX_GRAS_SC_CONTROL_MSAA_DISABLE;
+}
+#define GRAS_SC_MSAA(m) gras_sc_msaa(m)
+
 static bool
 lower_view_index(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -30,6 +48,44 @@ lower_view_index(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    nir_def_replace(&intr->def,
                    nir_load_const_ir3(b, 1, 32, nir_imm_int(b, 0), .base = 0));
    return true;
+}
+
+/* Sample positions of the standard 4x pattern (the A4XX order matches it),
+ * for gl_SamplePosition and interpolateAtSample: ir3 would use RGETPOS */
+static nir_def *
+sample_pos(nir_builder *b, nir_def *id, unsigned samples)
+{
+   if (samples < 4)
+      return nir_imm_vec2(b, 0.5f, 0.5f);
+   static const float pos[4][2] = {
+      { 0.375f, 0.125f }, { 0.875f, 0.375f }, { 0.125f, 0.625f }, { 0.625f, 0.875f },
+   };
+   nir_def *r = nir_imm_vec2(b, pos[0][0], pos[0][1]);
+   for (unsigned i = 1; i < 4; i++)
+      r = nir_bcsel(b, nir_ieq_imm(b, id, i), nir_imm_vec2(b, pos[i][0], pos[i][1]), r);
+   return r;
+}
+
+static bool
+lower_sample_pos(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   unsigned samples = (uintptr_t)data;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   switch (intr->intrinsic) {
+   case nir_intrinsic_load_sample_pos:
+      nir_def_replace(&intr->def, sample_pos(b, nir_load_sample_id(b), samples));
+      return true;
+   case nir_intrinsic_load_barycentric_at_sample: {
+      nir_def *off = nir_fadd_imm(b, sample_pos(b, intr->src[0].ssa, samples), -0.5f);
+      nir_def_replace(&intr->def,
+                      nir_load_barycentric_at_offset(b, 32, off,
+                         .interp_mode = nir_intrinsic_interp_mode(intr)));
+      return true;
+   }
+   default:
+      return false;
+   }
 }
 
 /* NIR of a graphics stage, lowered like compute shaders plus I/O */
@@ -76,13 +132,8 @@ gfx_stage_to_nir(struct fd4vk_device *device, struct fd4vk_pipeline *pipeline,
             nir_address_format_32bit_offset);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_push_constant,
             nir_metadata_control_flow, pipeline);
-   NIR_PASS(_, nir, nir_shader_tex_pass, lower_tex_deref,
-            nir_metadata_control_flow, pipeline);
-   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_image_deref,
-            nir_metadata_control_flow, pipeline);
-   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_uniform | nir_var_image,
-            NULL);
-
+   /* Input attachments become texel fetches before the descriptor derefs
+    * are lowered (else they turn into storage image loads) */
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       const nir_input_attachment_options att = {
          .use_fragcoord_sysval = true,
@@ -90,6 +141,14 @@ gfx_stage_to_nir(struct fd4vk_device *device, struct fd4vk_pipeline *pipeline,
       };
       NIR_PASS(_, nir, nir_lower_input_attachments, &att);
    }
+   NIR_PASS(_, nir, nir_shader_tex_pass, lower_tex_deref,
+            nir_metadata_control_flow, pipeline);
+   NIR_PASS(_, nir, nir_shader_tex_pass, lower_tex_ms,
+            nir_metadata_control_flow, NULL);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_image_deref,
+            nir_metadata_control_flow, pipeline);
+   NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_uniform | nir_var_image,
+            NULL);
 
    ir3_nir_lower_io_vars_to_temporaries(nir);
    nir_assign_io_var_locations(nir, nir_var_shader_in, &nir->num_inputs,
@@ -102,6 +161,11 @@ gfx_stage_to_nir(struct fd4vk_device *device, struct fd4vk_pipeline *pipeline,
    nir->info.num_textures = pipeline->tex_count;
    nir->info.num_images = pipeline->img_count;
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+
+   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_sample_pos,
+               nir_metadata_control_flow,
+               (void *)(uintptr_t)MAX2(pipeline->raster_samples, 1));
 
    struct ir3_shader_nir_options nir_options = { 0 };
    ir3_finalize_nir(compiler, &nir_options, nir);
@@ -132,6 +196,51 @@ gfx_variant(struct fd4vk_device *device, struct ir3_shader *shader,
    return v;
 }
 
+/* Alpha to coverage: the lowest round(alpha * samples) samples stay
+ * covered, through the FS sample mask output (which the hardware honours) */
+static bool
+lower_alpha_to_coverage(nir_shader *nir, unsigned samples)
+{
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_intrinsic_instr *color = NULL, *smask = NULL;
+
+   nir_foreach_block(block, impl) {
+      nir_foreach_instr(instr, block) {
+         if (instr->type != nir_instr_type_intrinsic)
+            continue;
+         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+         if (intr->intrinsic != nir_intrinsic_store_output)
+            continue;
+         nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
+         if (sem.location == FRAG_RESULT_DATA0 && !sem.dual_source_blend_index &&
+             intr->src[0].ssa->num_components == 4)
+            color = intr;
+         else if (sem.location == FRAG_RESULT_SAMPLE_MASK)
+            smask = intr;
+      }
+   }
+   if (!color)
+      return false;
+
+   nir_builder b = nir_builder_at(nir_after_instr(&color->instr));
+   nir_def *alpha = nir_fsat(&b, nir_f2f32(&b, nir_channel(&b, color->src[0].ssa, 3)));
+   nir_def *n = nir_f2i32(&b, nir_fadd_imm(&b, nir_fmul_imm(&b, alpha, samples), 0.5f));
+   nir_def *mask = nir_imm_int(&b, -1);
+   mask = nir_inot(&b, nir_ishl(&b, mask, n));
+
+   if (smask) {
+      b.cursor = nir_before_instr(&smask->instr);
+      nir_src_rewrite(&smask->src[0], nir_iand(&b, smask->src[0].ssa, mask));
+   } else {
+      nir_io_semantics sem = { .location = FRAG_RESULT_SAMPLE_MASK, .num_slots = 1 };
+      nir_store_output(&b, mask, nir_imm_int(&b, 0), .base = nir->num_outputs++,
+                       .write_mask = 1, .src_type = nir_type_int32,
+                       .io_semantics = sem);
+      nir->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK);
+   }
+   return nir_progress(true, impl, nir_metadata_control_flow);
+}
+
 /* Compile the stages of a graphics pipeline; mapping and push constants
  * come from the layout, as for compute */
 static VkResult
@@ -139,7 +248,8 @@ gfx_pipeline_compile(struct fd4vk_device *device,
                      struct fd4vk_pipeline *pipeline,
                      struct vk_pipeline_layout *layout,
                      const VkPipelineShaderStageCreateInfo *vs_info,
-                     const VkPipelineShaderStageCreateInfo *fs_info)
+                     const VkPipelineShaderStageCreateInfo *fs_info,
+                     const VkPipelineMultisampleStateCreateInfo *ms)
 {
    struct ir3_compiler *compiler = device->pdev->compiler;
    struct ir3_shader_options options;
@@ -147,6 +257,9 @@ gfx_pipeline_compile(struct fd4vk_device *device,
 
    pipeline->is_graphics = true;
    pipeline_layout_init(pipeline, layout, compiler, &options);
+   pipeline->raster_samples = ms ? ms->rasterizationSamples : 1;
+   pipeline->per_sample = ms && ms->sampleShadingEnable &&
+                          ms->minSampleShading * pipeline->raster_samples > 1.0f;
 
    nir_shader *vs = gfx_stage_to_nir(device, pipeline, vs_info, &result);
    if (!vs)
@@ -157,6 +270,10 @@ gfx_pipeline_compile(struct fd4vk_device *device,
       ralloc_free(vs);
       return result;
    }
+
+   /* Alpha to coverage: the FS writes the sample mask from alpha */
+   if (ms && ms->alphaToCoverageEnable)
+      NIR_PASS(_, fs, lower_alpha_to_coverage, ms->rasterizationSamples);
 
    pipeline->vs_shader = ir3_shader_from_nir(compiler, vs, &options, NULL);
    pipeline->fs_shader = ir3_shader_from_nir(compiler, fs, &options, NULL);
@@ -214,7 +331,8 @@ fd4vk_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache cache,
       result = vk_graphics_pipeline_state_fill(&device->vk, &state, ci, NULL,
                                                0, &all, NULL, 0, NULL);
       if (result == VK_SUCCESS)
-         result = gfx_pipeline_compile(device, pipeline, layout, vs, fs);
+         result = gfx_pipeline_compile(device, pipeline, layout, vs, fs,
+                                       ci->pMultisampleState);
       if (result != VK_SUCCESS) {
          fd4vk_DestroyPipeline(_device, fd4vk_pipeline_to_handle(pipeline),
                                pAllocator);
@@ -307,7 +425,8 @@ emit_shader_preload(struct fd_ringbuffer *ring, const struct ir3_shader_variant 
 static void
 emit_program(struct fd_ringbuffer *ring, const struct ir3_shader_variant *vs,
              const struct ir3_shader_variant *fs, uint32_t nr,
-             const struct fd4vk_mrt *mrts, bool flat_shade)
+             const struct fd4vk_mrt *mrts, bool flat_shade, uint32_t msaa,
+             bool per_sample)
 {
    enum { VS, FS };
    uint32_t constlen[2], constoff[2], instrlen[2], instroff[2];
@@ -492,8 +611,7 @@ emit_program(struct fd_ringbuffer *ring, const struct ir3_shader_variant *vs,
                      CONDREG(ij_regid[IJ_LINEAR_PIXEL], A4XX_GRAS_CNTL_IJ_LINEAR) |
                      CONDREG(ij_regid[IJ_PERSP_CENTROID], A4XX_GRAS_CNTL_IJ_PERSP));
 
-   OUT_PKT0(ring, REG_A4XX_RB_RENDER_CONTROL2, 1);
-   OUT_RING(ring, A4XX_RB_RENDER_CONTROL2_MSAA_SAMPLES(0) |
+   uint32_t rc2 = (msaa << 8) |
                      CONDREG(ij_regid[IJ_PERSP_PIXEL],
                              A4XX_RB_RENDER_CONTROL2_IJ_PERSP_PIXEL) |
                      CONDREG(ij_regid[IJ_PERSP_CENTROID],
@@ -503,16 +621,39 @@ emit_program(struct fd_ringbuffer *ring, const struct ir3_shader_variant *vs,
                      COND(fs->frag_face, A4XX_RB_RENDER_CONTROL2_FACENESS) |
                      CONDREG(samp_mask_regid, A4XX_RB_RENDER_CONTROL2_SAMPLEMASK) |
                      COND(fs->fragcoord_compmask != 0,
-                          A4XX_RB_RENDER_CONTROL2_COORD_MASK(fs->fragcoord_compmask)));
+                          A4XX_RB_RENDER_CONTROL2_COORD_MASK(fs->fragcoord_compmask));
+   /* Sample rate shading (blob A4xContext::ValidateMsaaState): bit 11, and
+    * the pixel/centroid barycentrics become per sample */
+   if (msaa && (per_sample || fs->sample_shading)) {
+      rc2 |= 1u << 11;
+      if (rc2 & (A4XX_RB_RENDER_CONTROL2_IJ_PERSP_PIXEL |
+                 A4XX_RB_RENDER_CONTROL2_IJ_PERSP_CENTROID)) {
+         rc2 &= ~(A4XX_RB_RENDER_CONTROL2_IJ_PERSP_PIXEL |
+                  A4XX_RB_RENDER_CONTROL2_IJ_PERSP_CENTROID);
+         rc2 |= A4XX_RB_RENDER_CONTROL2_IJ_PERSP_SAMPLE;
+      }
+      if (rc2 & (A4XX_RB_RENDER_CONTROL2_SIZE | (1u << 16))) {
+         rc2 &= ~(A4XX_RB_RENDER_CONTROL2_SIZE | (1u << 16));
+         rc2 |= 1u << 17;
+      }
+   }
+   OUT_PKT0(ring, REG_A4XX_RB_RENDER_CONTROL2, 1);
+   OUT_RING(ring, rc2);
 
    OUT_PKT0(ring, REG_A4XX_RB_FS_OUTPUT_REG, 1);
+   /* bit 4 here and bit 6 of SP_FS_OUTPUT_REG: the FS writes the sample
+    * mask (blob A4xContext::ValidateFsFboLinkage) */
    OUT_RING(ring, A4XX_RB_FS_OUTPUT_REG_MRT(nr) |
-                     COND(fs->writes_pos, A4XX_RB_FS_OUTPUT_REG_FRAG_WRITES_Z));
+                     COND(fs->writes_pos, A4XX_RB_FS_OUTPUT_REG_FRAG_WRITES_Z) |
+                     COND(fs->writes_smask, 0x10));
 
    OUT_PKT0(ring, REG_A4XX_SP_FS_OUTPUT_REG, 1);
    OUT_RING(ring, A4XX_SP_FS_OUTPUT_REG_MRT(nr) |
                      COND(fs->writes_pos, A4XX_SP_FS_OUTPUT_REG_DEPTH_ENABLE) |
-                     A4XX_SP_FS_OUTPUT_REG_DEPTH_REGID(posz_regid));
+                     A4XX_SP_FS_OUTPUT_REG_DEPTH_REGID(posz_regid) |
+                     COND(fs->writes_smask, 0x40) |
+                     A4XX_SP_FS_OUTPUT_REG_SAMPLEMASK_REGID(
+                        ir3_find_output_regid(fs, FRAG_RESULT_SAMPLE_MASK)));
 
    OUT_PKT0(ring, REG_A4XX_SP_FS_MRT_REG(0), 8);
    for (unsigned i = 0; i < 8; i++) {
@@ -979,7 +1120,7 @@ emit_draw_state(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
    if (g->has_depth || g->has_stencil)
       nr = MAX2(nr, 1);
 
-   emit_program(ring, vp, fp, nr, mrts, false);
+   emit_program(ring, vp, fp, nr, mrts, false, g->msaa, pipeline->per_sample);
    emit_vertex_bufs(cmd, ring, vp);
 
    OUT_PKT0(ring, REG_A4XX_RB_RENDER_COMPONENTS, 1);
@@ -1051,7 +1192,8 @@ emit_draw_state(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
 
    /* Rasterizer */
    uint32_t su = A4XX_GRAS_SU_MODE_CONTROL_LINEHALFWIDTH(dyn->rs.line.width / 2.0f) |
-                 A4XX_GRAS_SU_MODE_CONTROL_RENDERING_PASS;
+                 A4XX_GRAS_SU_MODE_CONTROL_RENDERING_PASS |
+                 COND(cmd->gfx_state.msaa, A4XX_GRAS_SU_MODE_CONTROL_MSAA_ENABLE);
    if (dyn->rs.cull_mode & VK_CULL_MODE_FRONT_BIT)
       su |= A4XX_GRAS_SU_MODE_CONTROL_CULL_FRONT;
    if (dyn->rs.cull_mode & VK_CULL_MODE_BACK_BIT)
@@ -1201,7 +1343,7 @@ emit_draw_state(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
    OUT_PKT0(ring, REG_A4XX_RB_FS_OUTPUT, 1);
    OUT_RING(ring, A4XX_RB_FS_OUTPUT_ENABLE_BLEND(mrt_blend) |
                      A4XX_RB_FS_OUTPUT_INDEPENDENT_BLEND |
-                     A4XX_RB_FS_OUTPUT_SAMPLE_MASK(0xffff));
+                     A4XX_RB_FS_OUTPUT_SAMPLE_MASK(dyn->ms.sample_mask & 0xffff));
 
    const float *bc = dyn->cb.blend_constants;
    OUT_PKT0(ring, REG_A4XX_RB_BLEND_RED, 8);
@@ -1473,7 +1615,7 @@ gfx_meta_pipeline(struct fd4vk_device *device, const uint32_t *fs_code,
    if (!pipeline)
       return vk_error(device, VK_ERROR_OUT_OF_HOST_MEMORY);
 
-   VkResult result = gfx_pipeline_compile(device, pipeline, layout, &vs, &fs);
+   VkResult result = gfx_pipeline_compile(device, pipeline, layout, &vs, &fs, NULL);
    *out = fd4vk_pipeline_to_handle(pipeline);
    if (result != VK_SUCCESS) {
       fd4vk_DestroyPipeline(_device, *out, NULL);
@@ -1686,11 +1828,11 @@ layout_gmem(struct fd4vk_cmd_buffer *cmd, struct fd4vk_gmem *gmem,
       if (!g->color[i].view)
          continue;
       g->color[i].gmem_base = align(total, gmem_align);
-      total = g->color[i].gmem_base + g->color[i].cpp * bin_w * bin_h;
+      total = g->color[i].gmem_base + (g->color[i].cpp << g->msaa) * bin_w * bin_h;
    }
    if (g->zs.view) {
       g->zs.gmem_base = align(total, gmem_align);
-      total = g->zs.gmem_base + g->zs.cpp * bin_w * bin_h;
+      total = g->zs.gmem_base + (g->zs.cpp << g->msaa) * bin_w * bin_h;
    }
    return total <= cmd->device->pdev->gmem_size;
 }
@@ -1736,6 +1878,8 @@ fill_attachment(struct fd4vk_attachment *att, const VkRenderingAttachmentInfo *i
    att->clear = info->clearValue;
    att->format = vk_format_to_pipe_format(view->vk.format);
    att->cpp = util_format_get_blocksize(att->format);
+   if (info->resolveMode != VK_RESOLVE_MODE_NONE)
+      att->resolve = fd4vk_image_view_from_handle(info->resolveImageView);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -1779,6 +1923,15 @@ fd4vk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       g->stencil_store = VK_ATTACHMENT_STORE_OP_DONT_CARE;
    }
 
+   /* Sample count of the pass, from its attachments */
+   g->msaa = 0;
+   for (unsigned i = 0; i < g->color_count; i++) {
+      if (g->color[i].view)
+         g->msaa = msaa_value(g->color[i].view->image->vk.samples);
+   }
+   if (g->zs.view)
+      g->msaa = msaa_value(g->zs.view->image->vk.samples);
+
    /* Split passes keep their contents in memory across the split */
    for (unsigned i = 0; i < g->color_count; i++) {
       if (resuming)
@@ -1805,7 +1958,7 @@ fd4vk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 /* MRT setup of a tile, as emit_mrt(): attachments at their GMEM bases */
 static void
 emit_gmem_mrts(struct fd_ringbuffer *ring, const struct fd4vk_attachment *atts,
-               uint32_t count, uint32_t bin_w, bool decode_srgb)
+               uint32_t count, uint32_t bin_w, bool decode_srgb, uint32_t msaa)
 {
    for (unsigned i = 0; i < A4XX_MAX_RENDER_TARGETS; i++) {
       enum a4xx_color_fmt format = 0;
@@ -1817,7 +1970,7 @@ emit_gmem_mrts(struct fd_ringbuffer *ring, const struct fd4vk_attachment *atts,
          format = fd4_pipe2color(atts[i].format);
          swap = fd4_pipe2swap(atts[i].format);
          srgb = decode_srgb && util_format_is_srgb(atts[i].format);
-         stride = bin_w * atts[i].cpp;
+         stride = (bin_w * atts[i].cpp) << msaa;
          base = atts[i].gmem_base;
       }
 
@@ -1958,7 +2111,7 @@ emit_gmem_clear(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
       }
    }
 
-   emit_program(ring, pipeline->vs, pipeline->fs, nr, mrts, false);
+   emit_program(ring, pipeline->vs, pipeline->fs, nr, mrts, false, cmd->gfx_state.msaa, false);
    emit_internal_state(ring, fb_w, fb_h, comps, comps);
 
    if (zs) {
@@ -2020,8 +2173,8 @@ emit_gmem_restore(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
    struct fd4vk_mrt mrt = { .format = util_format_is_depth_or_stencil(format)
                                          ? tex_format : format };
 
-   emit_gmem_mrts(ring, &one, 1, bin_w, false);
-   emit_program(ring, pipeline->vs, pipeline->fs, 1, &mrt, false);
+   emit_gmem_mrts(ring, &one, 1, bin_w, false, cmd->gfx_state.msaa);
+   emit_program(ring, pipeline->vs, pipeline->fs, 1, &mrt, false, cmd->gfx_state.msaa, false);
    emit_internal_state(ring, fb_w, fb_h, 0xf, 0xf);
 
    /* The attachment as a 2D texture */
@@ -2032,7 +2185,9 @@ emit_gmem_restore(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
                 A4XX_TEX_CONST_0_TYPE(A4XX_TEX_2D) |
                 fd4_tex_swiz(tex_format, PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y,
                              PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W);
-   tex.tex[1] = A4XX_TEX_CONST_1_WIDTH(u_minify(iv->image->vk.extent.width, lvl)) |
+   const uint32_t samples = iv->image->vk.samples;
+   tex.tex[1] = A4XX_TEX_CONST_1_WIDTH(u_minify(iv->image->vk.extent.width, lvl) *
+                                       samples) |
                 A4XX_TEX_CONST_1_HEIGHT(u_minify(iv->image->vk.extent.height, lvl));
    tex.tex[2] = A4XX_TEX_CONST_2_PITCHALIGN(l->pitchalign - 5) |
                 A4XX_TEX_CONST_2_PITCH(fdl_pitch(l, lvl));
@@ -2055,15 +2210,25 @@ emit_gmem_restore(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
    emit_textures(cmd, ring, SB4_FS_TEX, REG_A4XX_TPL1_TP_FS_BORDER_COLOR_BASE_ADDR,
                  pipeline->fs, pipeline, &bound);
 
-   uint32_t push[FD4VK_MAX_PUSH_CONSTANTS / 4] = { 0 };
-   emit_rect(cmd, ring, pipeline, push, fb_w, fb_h, rect, 0.0f);
+   /* One draw per sample, each writing only its sample */
+   for (uint32_t smp = 0; smp < samples; smp++) {
+      uint32_t push[FD4VK_MAX_PUSH_CONSTANTS / 4] = { 0 };
+      push[5] = samples;
+      push[6] = smp;
+      if (samples > 1) {
+         OUT_PKT0(ring, REG_A4XX_RB_FS_OUTPUT, 1);
+         OUT_RING(ring, A4XX_RB_FS_OUTPUT_INDEPENDENT_BLEND |
+                           A4XX_RB_FS_OUTPUT_SAMPLE_MASK(1u << smp));
+      }
+      emit_rect(cmd, ring, pipeline, push, fb_w, fb_h, rect, 0.0f);
+   }
 }
 
 /* Write a tile of an attachment from GMEM to memory, as emit_gmem2mem_surf() */
 static void
-emit_gmem_resolve(struct fd_ringbuffer *ring, const struct fd4vk_attachment *att)
+emit_gmem_resolve(struct fd_ringbuffer *ring, const struct fd4vk_attachment *att,
+                  struct fd4vk_image_view *iv, uint32_t msaa)
 {
-   struct fd4vk_image_view *iv = att->view;
    enum pipe_format format = att->format;
    uint32_t lvl = iv->vk.base_mip_level;
 
@@ -2074,7 +2239,10 @@ emit_gmem_resolve(struct fd_ringbuffer *ring, const struct fd4vk_attachment *att
                                                : PIPE_FORMAT_R8G8B8A8_UNORM;
 
    OUT_PKT0(ring, REG_A4XX_RB_COPY_CONTROL, 4);
-   OUT_RING(ring, A4XX_RB_COPY_CONTROL_MSAA_RESOLVE(MSAA_ONE) |
+   /* bits 0-1: GMEM samples, bit 6: resolve to fewer samples (blob
+    * A4xBltDevice::HwExecStore) */
+   bool resolve = msaa && iv->image->vk.samples == 1;
+   OUT_RING(ring, msaa | COND(resolve, 0x40) |
                      A4XX_RB_COPY_CONTROL_MODE(RB_COPY_RESOLVE) |
                      A4XX_RB_COPY_CONTROL_GMEM_BASE(att->gmem_base));
    OUT_RELOC(ring, iv->image->mem->bo, iv->offset, 0, 0);
@@ -2099,8 +2267,10 @@ emit_tile_depth(struct fd_ringbuffer *ring, const struct fd4vk_gfx_state *g,
       OUT_PKT0(ring, REG_A4XX_RB_DEPTH_INFO, 3);
       OUT_RING(ring, A4XX_RB_DEPTH_INFO_DEPTH_BASE(g->zs.gmem_base) |
                         A4XX_RB_DEPTH_INFO_DEPTH_FORMAT(fd4_pipe2depth(g->zs.format)));
-      OUT_RING(ring, A4XX_RB_DEPTH_PITCH(g->zs.cpp * bin_w));
-      OUT_RING(ring, A4XX_RB_DEPTH_PITCH2(g->zs.cpp * bin_w));
+      OUT_RING(ring, A4XX_RB_DEPTH_PITCH(g->zs.cpp * bin_w *
+                                         (1 << g->msaa)));
+      OUT_RING(ring, A4XX_RB_DEPTH_PITCH2(g->zs.cpp * bin_w *
+                                          (1 << g->msaa)));
    } else {
       OUT_PKT0(ring, REG_A4XX_RB_DEPTH_INFO, 3);
       OUT_RING(ring, 0);
@@ -2289,9 +2459,14 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
          OUT_RING(ring, 0x8);
          OUT_PKT0(ring, REG_A4XX_GRAS_SC_CONTROL, 1);
          OUT_RING(ring, A4XX_GRAS_SC_CONTROL_RENDER_MODE(RB_RENDERING_PASS) |
-                           A4XX_GRAS_SC_CONTROL_MSAA_DISABLE |
-                           A4XX_GRAS_SC_CONTROL_MSAA_SAMPLES(MSAA_ONE) |
+                           GRAS_SC_MSAA(g->msaa) |
                            A4XX_GRAS_SC_CONTROL_RASTER_MODE(1));
+         OUT_PKT0(ring, REG_A4XX_RB_MSAA_CONTROL, 1);
+         /* samples in bits 14-15, disable 12; 0x2382 takes them too */
+         OUT_RING(ring, g->msaa ? (g->msaa << 14)
+                                : A4XX_RB_MSAA_CONTROL_DISABLE);
+         OUT_PKT0(ring, 0x2382, 1);
+         OUT_RING(ring, g->msaa);
 
          /* Loads */
          for (unsigned i = 0; i < g->color_count; i++) {
@@ -2303,7 +2478,7 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
             emit_gmem_restore(cmd, ring, &g->zs, gmem.bin_w, fb_w, fb_h, tile);
 
          /* Clears, over the render area */
-         emit_gmem_mrts(ring, g->color, g->color_count, gmem.bin_w, true);
+         emit_gmem_mrts(ring, g->color, g->color_count, gmem.bin_w, true, g->msaa);
          if (clear_mask || zs_clear)
             emit_gmem_clear(cmd, ring, fb_w, fb_h, g->area, clear_mask, colors,
                             zs_clear, g->zs.clear.depthStencil.depth,
@@ -2311,8 +2486,7 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
 
          OUT_PKT0(ring, REG_A4XX_GRAS_SC_CONTROL, 1);
          OUT_RING(ring, A4XX_GRAS_SC_CONTROL_RENDER_MODE(RB_RENDERING_PASS) |
-                           A4XX_GRAS_SC_CONTROL_MSAA_DISABLE |
-                           A4XX_GRAS_SC_CONTROL_MSAA_SAMPLES(MSAA_ONE) |
+                           GRAS_SC_MSAA(g->msaa) |
                            A4XX_GRAS_SC_CONTROL_RASTER_MODE(0));
 
          /* gl_ViewIndex for the pass's shaders (c0.x) */
@@ -2352,8 +2526,7 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
          OUT_RING(ring, A4XX_RB_RENDER_CONTROL_DISABLE_COLOR_PIPE | 0xa);
          OUT_PKT0(ring, REG_A4XX_GRAS_SC_CONTROL, 1);
          OUT_RING(ring, A4XX_GRAS_SC_CONTROL_RENDER_MODE(RB_RESOLVE_PASS) |
-                           A4XX_GRAS_SC_CONTROL_MSAA_DISABLE |
-                           A4XX_GRAS_SC_CONTROL_MSAA_SAMPLES(MSAA_ONE) |
+                           GRAS_SC_MSAA(g->msaa) |
                            A4XX_GRAS_SC_CONTROL_RASTER_MODE(1));
          OUT_PKT0(ring, REG_A4XX_PC_PRIM_VTX_CNTL, 1);
          OUT_RING(ring, A4XX_PC_PRIM_VTX_CNTL_PROVOKING_VTX_LAST);
@@ -2370,7 +2543,7 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
 
          struct fd4vk_pipeline *clear =
             fd4vk_pipeline_from_handle(cmd->device->clear_pipeline);
-         emit_program(ring, clear->vs, clear->fs, 0, NULL, false);
+         emit_program(ring, clear->vs, clear->fs, 0, NULL, false, g->msaa, false);
          uint32_t push[FD4VK_MAX_PUSH_CONSTANTS / 4] = { 0 };
          float *f = (float *)push;
          f[0] = -1.0f; f[1] = -1.0f; f[2] = 1.0f; f[3] = 1.0f;
@@ -2380,17 +2553,21 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
          emit_vertex_bufs(cmd, ring, clear->vs);
 
          if (zs_store)
-            emit_gmem_resolve(ring, &g->zs);
+            emit_gmem_resolve(ring, &g->zs, g->zs.view, g->msaa);
+         if (g->zs.resolve)
+            emit_gmem_resolve(ring, &g->zs, g->zs.resolve, g->msaa);
          for (unsigned i = 0; i < g->color_count; i++) {
             if (g->color[i].view &&
                 g->color[i].store == VK_ATTACHMENT_STORE_OP_STORE)
-               emit_gmem_resolve(ring, &g->color[i]);
+               emit_gmem_resolve(ring, &g->color[i], g->color[i].view, g->msaa);
+            if (g->color[i].resolve)
+               emit_gmem_resolve(ring, &g->color[i], g->color[i].resolve,
+                                 g->msaa);
          }
 
          OUT_PKT0(ring, REG_A4XX_GRAS_SC_CONTROL, 1);
          OUT_RING(ring, A4XX_GRAS_SC_CONTROL_RENDER_MODE(RB_RENDERING_PASS) |
-                           A4XX_GRAS_SC_CONTROL_MSAA_DISABLE |
-                           A4XX_GRAS_SC_CONTROL_MSAA_SAMPLES(MSAA_ONE) |
+                           GRAS_SC_MSAA(g->msaa) |
                            A4XX_GRAS_SC_CONTROL_RASTER_MODE(0));
       }
    }
@@ -2526,7 +2703,7 @@ blit_layer(struct fd4vk_cmd_buffer *cmd, struct fd4vk_image *src,
    if (ring) {
       uint32_t fb_w = dx1, fb_h = dy1;
       struct fd4vk_mrt mrt = { .format = dfmt, .decode_srgb = true };
-      emit_program(ring, pipeline->vs, pipeline->fs, 1, &mrt, false);
+      emit_program(ring, pipeline->vs, pipeline->fs, 1, &mrt, false, cmd->gfx_state.msaa, false);
       emit_internal_state(ring, fb_w, fb_h, 0xf, 0xf);
 
       bool linear = filter == VK_FILTER_LINEAR && !kind;
@@ -2610,7 +2787,68 @@ VKAPI_ATTR void VKAPI_CALL
 fd4vk_CmdResolveImage2(VkCommandBuffer commandBuffer,
                        const VkResolveImageInfo2 *pInfo)
 {
-   /* Single-sampled only, so a resolve is a copy */
+   VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+   VK_FROM_HANDLE(fd4vk_image, src, pInfo->srcImage);
+   VK_FROM_HANDLE(fd4vk_image, dst, pInfo->dstImage);
+
+   /* Multisampled: load the samples into GMEM and resolve them on the way
+    * out, as a resolve attachment does */
+   if (src->vk.samples > 1) {
+      const VkComponentMapping identity = { 0 };
+      for (uint32_t i = 0; i < pInfo->regionCount; i++) {
+         const VkImageResolve2 *r = &pInfo->pRegions[i];
+         const VkImageSubresourceRange range = {
+            .aspectMask = r->srcSubresource.aspectMask,
+            .baseMipLevel = r->srcSubresource.mipLevel,
+            .levelCount = 1,
+            .baseArrayLayer = r->srcSubresource.baseArrayLayer,
+            .layerCount = r->srcSubresource.layerCount,
+         };
+         uint32_t layers = vk_image_subresource_layer_count(&src->vk, &range);
+         for (uint32_t l = 0; l < layers; l++) {
+            struct fd4vk_image_view sview, dview;
+            memset(&sview, 0, sizeof(sview));
+            memset(&dview, 0, sizeof(dview));
+            fd4vk_image_view_init(&sview, src, VK_IMAGE_VIEW_TYPE_2D, src->vk.format,
+                                  VK_IMAGE_ASPECT_COLOR_BIT, r->srcSubresource.mipLevel,
+                                  1, r->srcSubresource.baseArrayLayer + l, 1, &identity);
+            sview.vk.format = src->vk.format;
+            sview.vk.base_mip_level = r->srcSubresource.mipLevel;
+            sview.image = src;
+            fd4vk_image_view_init(&dview, dst, VK_IMAGE_VIEW_TYPE_2D, dst->vk.format,
+                                  VK_IMAGE_ASPECT_COLOR_BIT, r->dstSubresource.mipLevel,
+                                  1, r->dstSubresource.baseArrayLayer + l, 1, &identity);
+            dview.vk.format = dst->vk.format;
+            dview.vk.base_mip_level = r->dstSubresource.mipLevel;
+            dview.image = dst;
+
+            VkRenderingAttachmentInfo att = {
+               .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+               .imageView = fd4vk_image_view_to_handle(&sview),
+               .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+               .resolveMode = VK_RESOLVE_MODE_AVERAGE_BIT,
+               .resolveImageView = fd4vk_image_view_to_handle(&dview),
+               .resolveImageLayout = VK_IMAGE_LAYOUT_GENERAL,
+               .loadOp = VK_ATTACHMENT_LOAD_OP_LOAD,
+               .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE,
+            };
+            VkRenderingInfo ri = {
+               .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+               .renderArea = { { r->dstOffset.x, r->dstOffset.y },
+                               { r->extent.width, r->extent.height } },
+               .layerCount = 1,
+               .colorAttachmentCount = 1,
+               .pColorAttachments = &att,
+            };
+            fd4vk_CmdBeginRendering(commandBuffer, &ri);
+            fd4vk_CmdEndRendering(commandBuffer);
+         }
+      }
+      (void)cmd;
+      return;
+   }
+
+   /* Single-sampled, so a resolve is a copy */
    VkImageCopy2 regions[16];
    uint32_t n = MIN2(pInfo->regionCount, 16);
    for (uint32_t i = 0; i < n; i++) {

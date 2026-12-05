@@ -91,6 +91,9 @@ struct fd4vk_pipeline {
    uint32_t img_base[MESA_VK_MAX_DESCRIPTOR_SETS][32];
    uint32_t tex_count, samp_count, img_count;
    bool uses_tg4;
+   /* sample rate shading forced by minSampleShading */
+   bool per_sample;
+   uint32_t raster_samples;
    uint32_t set_count;
    /* First const register (vec4) of the push constants */
    uint32_t push_base_vec4, push_size_vec4;
@@ -485,6 +488,62 @@ lower_tex_deref(nir_builder *b, nir_tex_instr *tex, void *data)
    return progress;
 }
 
+/* Multisampled images are stored with the 4 samples of a pixel side by
+ * side, and their texture descriptors are 4x as wide: sample s of (x, y)
+ * is texel (4x + s, y). */
+static bool
+lower_tex_ms(nir_builder *b, nir_tex_instr *tex, void *data)
+{
+   if (tex->sampler_dim != GLSL_SAMPLER_DIM_MS &&
+       tex->sampler_dim != GLSL_SAMPLER_DIM_SUBPASS_MS)
+      return false;
+
+   b->cursor = nir_before_instr(&tex->instr);
+   switch (tex->op) {
+   case nir_texop_txf_ms: {
+      int c = nir_tex_instr_src_index(tex, nir_tex_src_coord);
+      int m = nir_tex_instr_src_index(tex, nir_tex_src_ms_index);
+      nir_def *coord = tex->src[c].src.ssa;
+      nir_def *sample = m >= 0 ? tex->src[m].src.ssa : nir_imm_int(b, 0);
+      nir_def *x = nir_iadd(b, nir_imul_imm(b, nir_channel(b, coord, 0), 4),
+                            sample);
+      nir_def *comps[3] = { x, NULL, NULL };
+      for (unsigned i = 1; i < coord->num_components; i++)
+         comps[i] = nir_channel(b, coord, i);
+      nir_src_rewrite(&tex->src[c].src, nir_vec(b, comps, coord->num_components));
+      if (m >= 0)
+         nir_tex_instr_remove_src(tex, m);
+      if (nir_tex_instr_src_index(tex, nir_tex_src_lod) < 0)
+         nir_tex_instr_add_src(tex, nir_tex_src_lod, nir_imm_int(b, 0));
+      tex->op = nir_texop_txf;
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      return true;
+   }
+   case nir_texop_txs: {
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      if (nir_tex_instr_src_index(tex, nir_tex_src_lod) < 0)
+         nir_tex_instr_add_src(tex, nir_tex_src_lod, nir_imm_int(b, 0));
+      b->cursor = nir_after_instr(&tex->instr);
+      nir_def *size = &tex->def;
+      nir_def *comps[3] = { nir_ushr_imm(b, nir_channel(b, size, 0), 2), NULL, NULL };
+      for (unsigned i = 1; i < size->num_components; i++)
+         comps[i] = nir_channel(b, size, i);
+      nir_def *fixed = nir_vec(b, comps, size->num_components);
+      nir_def_rewrite_uses_after(size, fixed);
+      return true;
+   }
+   case nir_texop_texture_samples:
+      nir_def_replace(&tex->def, nir_imm_int(b, 4));
+      return true;
+   case nir_texop_samples_identical:
+      nir_def_replace(&tex->def, nir_imm_false(b));
+      return true;
+   default:
+      tex->sampler_dim = GLSL_SAMPLER_DIM_2D;
+      return true;
+   }
+}
+
 static bool
 lower_image_deref(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
@@ -817,6 +876,8 @@ fd4vk_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
                nir_metadata_control_flow, pipeline);
       NIR_PASS(_, nir, nir_shader_tex_pass, lower_tex_deref,
                nir_metadata_control_flow, pipeline);
+      NIR_PASS(_, nir, nir_shader_tex_pass, lower_tex_ms,
+               nir_metadata_control_flow, NULL);
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_image_deref,
                nir_metadata_control_flow, pipeline);
       NIR_PASS(_, nir, nir_remove_dead_variables,
@@ -2162,9 +2223,10 @@ clear_subresources(struct fd4vk_cmd_buffer *cmd, struct fd4vk_image *image,
       uint32_t layers = is_3d ? ext.depth
                               : vk_image_subresource_layer_count(&image->vk,
                                                                  range);
+      /* cpp: the pattern's size; multisampled pixels repeat it per sample */
       meta_fill_rows(cmd, &rows,
                      DIV_ROUND_UP(ext.width, util_format_get_blockwidth(format)) *
-                        cpp,
+                        image->layout.cpp,
                      DIV_ROUND_UP(ext.height, util_format_get_blockheight(format)),
                      layers, cpp, pattern, mask);
    }
@@ -2183,8 +2245,9 @@ fd4vk_CmdClearColorImage(VkCommandBuffer commandBuffer, VkImage _image,
 
    util_format_pack_rgba(image->layout.format, pattern, color->uint32, 1);
    for (uint32_t i = 0; i < rangeCount; i++)
-      clear_subresources(cmd, image, &pRanges[i], image->layout.cpp, pattern,
-                         mask);
+      clear_subresources(cmd, image, &pRanges[i],
+                         util_format_get_blocksize(image->layout.format),
+                         pattern, mask);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -2217,8 +2280,9 @@ fd4vk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage _image,
             mask[0] |= 0xff000000;
          }
       }
-      clear_subresources(cmd, image, &pRanges[i], image->layout.cpp, pattern,
-                         mask);
+      clear_subresources(cmd, image, &pRanges[i],
+                         util_format_get_blocksize(image->layout.format),
+                         pattern, mask);
    }
 }
 

@@ -185,6 +185,8 @@ struct fd4vk_attachment {
    enum pipe_format format;
    uint32_t cpp;
    uint32_t gmem_base;
+   /* resolve target of a multisampled attachment */
+   struct fd4vk_image_view *resolve;
 };
 
 /* Graphics state of a command buffer */
@@ -221,6 +223,8 @@ struct fd4vk_gfx_state {
    /* Occlusion samples of the pass: sample k of tile t is at
     * the tile's base (CP_SCRATCH_REG4) + k * 128 */
    uint32_t sample_count;
+   /* A4XX sample count encoding of the pass: 0 1x, 1 2x, 2 4x */
+   uint32_t msaa;
    uint32_t occ_count;
    struct {
       struct fd_bo *bo;
