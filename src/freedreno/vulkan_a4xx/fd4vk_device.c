@@ -177,6 +177,7 @@ fd4vk_get_features(struct vk_features *f)
       .independentBlend = true,
       .logicOp = true,
       .multiDrawIndirect = true,
+      .drawIndirectFirstInstance = true,
       .depthClamp = true,
       .depthBiasClamp = true,
       .fillModeNonSolid = true,

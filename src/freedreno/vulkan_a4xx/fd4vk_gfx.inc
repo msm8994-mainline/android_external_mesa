@@ -55,6 +55,14 @@ gfx_stage_to_nir(struct fd4vk_device *device, struct fd4vk_pipeline *pipeline,
       return NULL;
 
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      /* gl_PointCoord: a PNTC varying the VPC replaces (VARYING_PS_REPL),
+       * before the system value variable turns into load_point_coord */
+      const nir_lower_sysvals_to_varyings_options sysvals = {
+         .point_coord = true,
+      };
+      NIR_PASS(_, nir, nir_lower_sysvals_to_varyings, &sysvals);
+   }
    NIR_PASS(_, nir, nir_lower_system_values);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_view_index,
             nir_metadata_control_flow, NULL);
@@ -535,6 +543,21 @@ emit_program(struct fd_ringbuffer *ring, const struct ir3_shader_variant *vs,
             }
          }
       }
+
+      /* Point coordinate, upper left origin: two 2-bit fields per
+       * component, 01 -> S, 10 -> T (11 would be 1 - T) */
+      if (fs->inputs[j].slot == VARYING_SLOT_PNTC) {
+         const unsigned mask = 0b1001;
+         loc = fs->inputs[j].inloc;
+         if (compmask & 0x1) {
+            vpsrepl[loc / 16] |= ((mask >> 0) & 0x3) << ((loc % 16) * 2);
+            loc++;
+         }
+         if (compmask & 0x2) {
+            vpsrepl[loc / 16] |= ((mask >> 2) & 0x3) << ((loc % 16) * 2);
+            loc++;
+         }
+      }
    }
 
    OUT_PKT0(ring, REG_A4XX_VPC_ATTR, 2);
@@ -878,6 +901,64 @@ emit_vs_driver_params(struct fd_ringbuffer *ring,
       emit_const_direct(ring, SB4_VS_SHADER, offset, size, (uint32_t *)&p);
 }
 
+/* Driver params of an indirect draw: the draw index from the CPU, the base
+ * vertex/instance copied from the indirect command by the CP */
+static void
+emit_vs_driver_params_indirect(struct fd4vk_cmd_buffer *cmd,
+                               struct fd_ringbuffer *ring,
+                               const struct ir3_shader_variant *v,
+                               struct fd_bo *cmd_bo, uint64_t cmd_off,
+                               bool indexed, uint32_t draw_id)
+{
+   if (!v->need_driver_params)
+      return;
+
+   const struct ir3_const_state *cs = ir3_const_state(v);
+   if (!ir3_const_can_upload(&cs->allocs, IR3_CONST_ALLOC_DRIVER_PARAMS,
+                             v->constlen))
+      return;
+
+   uint32_t offset = cs->allocs.consts[IR3_CONST_ALLOC_DRIVER_PARAMS].offset_vec4;
+   uint32_t size = MIN2(cs->num_driver_params, (v->constlen - offset) * 4);
+   size = MIN2(align(size, 4), sizeof(struct ir3_driver_params_vs) / 4);
+   if (!size)
+      return;
+
+   struct fd_bo *bo;
+   uint32_t boff;
+   uint32_t *map = fd4vk_cmd_upload(cmd, size * 4, 64, &bo, &boff);
+   if (!map)
+      return;
+   memset(map, 0, size * 4);
+   struct ir3_driver_params_vs *p = (void *)map;
+   p->draw_id = draw_id;
+   p->is_indexed_draw = indexed ? ~0u : 0;
+
+   /* VkDrawIndirectCommand: firstVertex, firstInstance at dwords 2, 3;
+    * VkDrawIndexedIndirectCommand: vertexOffset, firstInstance at 3, 4 */
+   const uint32_t first = indexed ? 3 : 2;
+   const uint32_t dst[2] = { IR3_DP_VS(vtxid_base), IR3_DP_VS(instid_base) };
+   for (uint32_t k = 0; k < 2; k++) {
+      if (dst[k] >= size)
+         continue;
+      OUT_PKT3(ring, CP_MEM_TO_MEM, 3);
+      OUT_RING(ring, 0);
+      OUT_RELOC(ring, bo, boff + 4 * dst[k], 0, 0);
+      OUT_RELOC(ring, cmd_bo, cmd_off + 4 * (first + k), 0, 0);
+   }
+   OUT_PKT3(ring, CP_WAIT_MEM_WRITES, 1);
+   OUT_RING(ring, 0);
+   OUT_PKT3(ring, CP_WAIT_FOR_ME, 1);
+   OUT_RING(ring, 0);
+
+   OUT_PKT3(ring, CP_LOAD_STATE4, 2);
+   OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(offset) |
+                     CP_LOAD_STATE4_0_STATE_SRC(SS4_INDIRECT) |
+                     CP_LOAD_STATE4_0_STATE_BLOCK(SB4_VS_SHADER) |
+                     CP_LOAD_STATE4_0_NUM_UNIT(size / 4));
+   OUT_RELOC(ring, bo, boff, CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS), 0);
+}
+
 /* All state of a draw, as fd4_emit_state() with everything dirty */
 static void
 emit_draw_state(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
@@ -1184,6 +1265,18 @@ draw_initiator(enum pc_di_primtype prim, enum pc_di_src_sel src,
           CP_DRAW_INDX_OFFSET_0_VIS_CULL(IGNORE_VISIBILITY);
 }
 
+/* Points take their size from the VS only with the _PSIZE primitive, as
+ * fd4_draw_emit() */
+static enum pc_di_primtype
+draw_prim(struct fd4vk_cmd_buffer *cmd, const struct ir3_shader_variant *vp)
+{
+   enum pc_di_primtype prim =
+      prim_type(cmd->vk.dynamic_graphics_state.ia.primitive_topology);
+   if (prim == DI_PT_POINTLIST && vp->writes_psize)
+      prim = DI_PT_POINTLIST_PSIZE;
+   return prim;
+}
+
 /* Variants for the bound textures of a graphics pipeline */
 static bool
 gfx_variants(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline,
@@ -1248,7 +1341,7 @@ fd4vk_CmdDraw(VkCommandBuffer commandBuffer, uint32_t vertexCount,
    emit_draw_state(cmd, ring, pipeline, vp, fp, false, firstVertex,
                    firstInstance);
    OUT_PKT3(ring, CP_DRAW_INDX_OFFSET, 3);
-   OUT_RING(ring, draw_initiator(prim_type(cmd->vk.dynamic_graphics_state.ia.primitive_topology),
+   OUT_RING(ring, draw_initiator(draw_prim(cmd, vp),
                                  DI_SRC_SEL_AUTO_INDEX, 4));
    OUT_RING(ring, instanceCount);
    OUT_RING(ring, vertexCount);
@@ -1273,7 +1366,7 @@ fd4vk_CmdDrawIndexed(VkCommandBuffer commandBuffer, uint32_t indexCount,
    emit_draw_state(cmd, ring, pipeline, vp, fp, true, vertexOffset,
                    firstInstance);
    OUT_PKT3(ring, CP_DRAW_INDX_OFFSET, 6);
-   OUT_RING(ring, draw_initiator(prim_type(cmd->vk.dynamic_graphics_state.ia.primitive_topology),
+   OUT_RING(ring, draw_initiator(draw_prim(cmd, vp),
                                  DI_SRC_SEL_DMA, g->ib.index_size));
    OUT_RING(ring, instanceCount);
    OUT_RING(ring, indexCount);
@@ -1296,15 +1389,16 @@ draw_indirect(struct fd4vk_cmd_buffer *cmd, struct fd4vk_buffer *buffer,
       return;
 
    for (uint32_t i = 0; i < drawCount; i++) {
-      struct fd_ringbuffer *ring = draw_begin(cmd, &pipeline, &vp, &fp, 16);
+      struct fd_ringbuffer *ring = draw_begin(cmd, &pipeline, &vp, &fp, 64);
       if (!ring)
          return;
       uint64_t off = buffer->offset + offset + (uint64_t)i * stride;
       enum pc_di_primtype prim =
-         prim_type(cmd->vk.dynamic_graphics_state.ia.primitive_topology);
+         draw_prim(cmd, vp);
 
-      /* The base vertex/instance of the driver params are not known here */
       emit_draw_state(cmd, ring, pipeline, vp, fp, indexed, 0, 0);
+      emit_vs_driver_params_indirect(cmd, ring, vp, buffer->mem->bo, off,
+                                     indexed, i);
 
       OUT_PKT3(ring, CP_EVENT_WRITE, 1);
       OUT_RING(ring, CACHE_FLUSH);

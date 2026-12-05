@@ -607,11 +607,15 @@ fd4vk_variant_upload(struct fd4vk_device *device, struct ir3_shader_variant *v)
 {
    if (v->bo)
       return true;
-   struct fd_bo *bo = fd_bo_new(device->dev, v->info.size, FD_BO_GPUREADONLY,
-                                "vk shader");
+   /* Slack after the constant data: const loads go in groups of 4 vec4s,
+    * and reading them straight from here needs no copy */
+   const uint32_t slack = 1024;
+   struct fd_bo *bo = fd_bo_new(device->dev, v->info.size + slack,
+                                FD_BO_GPUREADONLY, "vk shader");
    if (!bo)
       return false;
    memcpy(fd_bo_map(bo), v->bin, v->info.size);
+   memset((char *)fd_bo_map(bo) + v->info.size, 0, slack);
    v->bo = bo;
    return true;
 }
@@ -1137,8 +1141,10 @@ emit_consts(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
    struct fd4vk_descriptor ubos[64];
    /* Ranges ir3 moved into the const file can come from any UBO, while
     * num_ubos only counts those still read through pointers */
-   uint32_t num_ubos = MIN2(MAX2(cs->num_ubos, pipeline->ubo_count + 1),
-                            ARRAY_SIZE(ubos));
+   uint32_t num_ubos = MAX2(cs->num_ubos, pipeline->ubo_count + 1);
+   if (cs->consts_ubo.idx >= 0)
+      num_ubos = MAX2(num_ubos, cs->consts_ubo.idx + 1);
+   num_ubos = MIN2(num_ubos, ARRAY_SIZE(ubos));
 
    if (pipeline->has_push &&
        ir3_const_can_upload(&cs->allocs, IR3_CONST_ALLOC_PUSH_CONSTS,
@@ -1187,7 +1193,12 @@ emit_consts(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
             OUT_RELOC(ring, ubo, uoff + 4 * d, 0, 0);
             OUT_RELOC(ring, src_bo, src + 4 * d, 0, 0);
          }
+         /* The CP_LOAD_STATE4 fetch below must see the copies */
+         OUT_PKT3(ring, CP_WAIT_MEM_WRITES, 1);
+         OUT_RING(ring, 0);
          OUT_PKT3(ring, CP_WAIT_FOR_IDLE, 1);
+         OUT_RING(ring, 0);
+         OUT_PKT3(ring, CP_WAIT_FOR_ME, 1);
          OUT_RING(ring, 0);
          src_bo = ubo;
          src = uoff;
