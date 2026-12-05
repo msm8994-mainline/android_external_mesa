@@ -100,6 +100,7 @@ struct fd4vk_device {
    VkPipeline clear_pipeline;
    VkPipeline restore_pipeline[3]; /* float, uint, sint */
    VkPipeline blit_pipeline[3];
+   VkPipeline blit3d_pipeline;     /* float blits from 3D images */
    VkPipeline resolve_pipeline[3]; /* shader resolves: float, uint, sint */
 };
 

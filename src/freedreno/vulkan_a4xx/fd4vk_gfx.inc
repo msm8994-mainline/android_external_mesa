@@ -13,6 +13,7 @@
 #include "fd4vk_restore_u_spv.h"
 #include "fd4vk_restore_i_spv.h"
 #include "fd4vk_blit_f_spv.h"
+#include "fd4vk_blit3d_f_spv.h"
 #include "fd4vk_blit_u_spv.h"
 #include "fd4vk_blit_i_spv.h"
 #include "fd4vk_resolve_f_spv.h"
@@ -1650,6 +1651,9 @@ gfx_meta_get(struct fd4vk_cmd_buffer *cmd)
       result = device->vk.dispatch_table.CreatePipelineLayout(
          _device, &plci, NULL, &device->gfx_meta_layout);
    }
+   if (result == VK_SUCCESS && !device->blit3d_pipeline)
+      result = gfx_meta_pipeline(device, fd4vk_blit3d_f_spv, sizeof(fd4vk_blit3d_f_spv),
+                                 &device->blit3d_pipeline);
    if (result == VK_SUCCESS && !device->clear_pipeline)
       result = gfx_meta_pipeline(device, fd4vk_clear_spv, sizeof(fd4vk_clear_spv),
                                  &device->clear_pipeline);
@@ -1694,6 +1698,7 @@ fd4vk_gfx_meta_finish(struct fd4vk_device *device)
    VkDevice _device = fd4vk_device_to_handle(device);
 
    fd4vk_DestroyPipeline(_device, device->clear_pipeline, NULL);
+   fd4vk_DestroyPipeline(_device, device->blit3d_pipeline, NULL);
    for (unsigned i = 0; i < 3; i++) {
       fd4vk_DestroyPipeline(_device, device->restore_pipeline[i], NULL);
       fd4vk_DestroyPipeline(_device, device->blit_pipeline[i], NULL);
@@ -2749,7 +2754,7 @@ static void
 blit_layer(struct fd4vk_cmd_buffer *cmd, struct fd4vk_image *src,
            uint32_t src_level, uint32_t src_layer, struct fd4vk_image *dst,
            uint32_t dst_level, uint32_t dst_layer, const VkOffset3D *so,
-           const VkOffset3D *dofs, VkFilter filter)
+           const VkOffset3D *dofs, VkFilter filter, float src_w)
 {
    struct fd4vk_gfx_state *g = &cmd->gfx_state;
    const VkComponentMapping identity = { 0 };
@@ -2760,9 +2765,11 @@ blit_layer(struct fd4vk_cmd_buffer *cmd, struct fd4vk_image *src,
 
    memset(&sview, 0, sizeof(sview));
    memset(&dview, 0, sizeof(dview));
-   fd4vk_image_view_init(&sview, src, VK_IMAGE_VIEW_TYPE_2D, src->vk.format,
-                         VK_IMAGE_ASPECT_COLOR_BIT, src_level, 1, src_layer, 1,
-                         &identity);
+   bool src3d = src_w >= 0.0f && !kind;
+   fd4vk_image_view_init(&sview, src,
+                         src3d ? VK_IMAGE_VIEW_TYPE_3D : VK_IMAGE_VIEW_TYPE_2D,
+                         src->vk.format, VK_IMAGE_ASPECT_COLOR_BIT, src_level, 1,
+                         src3d ? 0 : src_layer, 1, &identity);
    fd4vk_image_view_init(&dview, dst, VK_IMAGE_VIEW_TYPE_2D, dst->vk.format,
                          VK_IMAGE_ASPECT_COLOR_BIT, dst_level, 1, dst_layer, 1,
                          &identity);
@@ -2792,7 +2799,8 @@ blit_layer(struct fd4vk_cmd_buffer *cmd, struct fd4vk_image *src,
    fd4vk_CmdBeginRendering(fd4vk_cmd_buffer_to_handle(cmd), &ri);
 
    struct fd4vk_pipeline *pipeline =
-      fd4vk_pipeline_from_handle(cmd->device->blit_pipeline[kind]);
+      fd4vk_pipeline_from_handle(src3d ? cmd->device->blit3d_pipeline
+                                       : cmd->device->blit_pipeline[kind]);
    struct fd_ringbuffer *ring = fd4vk_cs_reserve(cmd, 2400);
    if (ring) {
       uint32_t fb_w = dx1, fb_h = dy1;
@@ -2829,6 +2837,7 @@ blit_layer(struct fd4vk_cmd_buffer *cmd, struct fd4vk_image *src,
       f[9] = ky / sh;
       f[10] = (so[0].x - dofs[0].x * kx) / sw;
       f[11] = (so[0].y - dofs[0].y * ky) / sh;
+      f[5] = src_w;
       emit_rect(cmd, ring, pipeline, push, fb_w, fb_h, ri.renderArea, 0.0f);
    }
 
@@ -2856,6 +2865,7 @@ fd4vk_CmdBlitImage2(VkCommandBuffer commandBuffer,
 
       for (uint32_t l = 0; l < layers; l++) {
          uint32_t dl, sl;
+         float sw = -1.0f;
          if (dst3d) {
             int32_t dz0 = MIN2(b->dstOffsets[0].z, b->dstOffsets[1].z);
             dl = dz0 + l;
@@ -2865,6 +2875,9 @@ fd4vk_CmdBlitImage2(VkCommandBuffer commandBuffer,
                        t * (b->srcOffsets[1].z - b->srcOffsets[0].z);
             sl = src3d ? (uint32_t)CLAMP(sz, 0, src->vk.extent.depth - 1)
                        : b->srcSubresource.baseArrayLayer + l;
+            /* linear: sample between the slices, normalized */
+            if (src3d && pInfo->filter == VK_FILTER_LINEAR)
+               sw = sz / u_minify(src->vk.extent.depth, b->srcSubresource.mipLevel);
          } else {
             dl = b->dstSubresource.baseArrayLayer + l;
             sl = src3d ? (uint32_t)MIN2(b->srcOffsets[0].z, b->srcOffsets[1].z) + l
@@ -2872,7 +2885,7 @@ fd4vk_CmdBlitImage2(VkCommandBuffer commandBuffer,
          }
          blit_layer(cmd, src, b->srcSubresource.mipLevel, sl, dst,
                     b->dstSubresource.mipLevel, dl, b->srcOffsets,
-                    b->dstOffsets, pInfo->filter);
+                    b->dstOffsets, pInfo->filter, sw);
       }
    }
 }
