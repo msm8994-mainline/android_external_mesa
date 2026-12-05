@@ -15,6 +15,9 @@
 #include "fd4vk_blit_f_spv.h"
 #include "fd4vk_blit_u_spv.h"
 #include "fd4vk_blit_i_spv.h"
+#include "fd4vk_resolve_f_spv.h"
+#include "fd4vk_resolve_u_spv.h"
+#include "fd4vk_resolve_i_spv.h"
 
 #define CONDREG(r, val) COND((r) != regid(63, 0), (val))
 
@@ -1672,6 +1675,16 @@ gfx_meta_get(struct fd4vk_cmd_buffer *cmd)
       { fd4vk_blit_u_spv, sizeof(fd4vk_blit_u_spv) },
       { fd4vk_blit_i_spv, sizeof(fd4vk_blit_i_spv) },
    };
+   static const struct { const uint32_t *code; size_t size; } resolve[3] = {
+      { fd4vk_resolve_f_spv, sizeof(fd4vk_resolve_f_spv) },
+      { fd4vk_resolve_u_spv, sizeof(fd4vk_resolve_u_spv) },
+      { fd4vk_resolve_i_spv, sizeof(fd4vk_resolve_i_spv) },
+   };
+   for (unsigned i = 0; i < 3 && result == VK_SUCCESS; i++) {
+      if (!device->resolve_pipeline[i])
+         result = gfx_meta_pipeline(device, resolve[i].code, resolve[i].size,
+                                    &device->resolve_pipeline[i]);
+   }
    for (unsigned i = 0; i < 3 && result == VK_SUCCESS; i++) {
       if (!device->restore_pipeline[i])
          result = gfx_meta_pipeline(device, restore[i].code, restore[i].size,
@@ -1696,6 +1709,7 @@ fd4vk_gfx_meta_finish(struct fd4vk_device *device)
    for (unsigned i = 0; i < 3; i++) {
       fd4vk_DestroyPipeline(_device, device->restore_pipeline[i], NULL);
       fd4vk_DestroyPipeline(_device, device->blit_pipeline[i], NULL);
+      fd4vk_DestroyPipeline(_device, device->resolve_pipeline[i], NULL);
    }
    if (device->gfx_meta_layout)
       device->vk.dispatch_table.DestroyPipelineLayout(
@@ -1877,6 +1891,8 @@ fill_attachment(struct fd4vk_attachment *att, const VkRenderingAttachmentInfo *i
    att->store = info->storeOp;
    att->clear = info->clearValue;
    att->format = vk_format_to_pipe_format(view->vk.format);
+   if (view->image->vk.samples > 1 && !util_format_is_depth_or_stencil(att->format))
+      att->format = fd4vk_ms_format(att->format);
    att->cpp = util_format_get_blocksize(att->format);
    if (info->resolveMode != VK_RESOLVE_MODE_NONE)
       att->resolve = fd4vk_image_view_from_handle(info->resolveImageView);
@@ -2232,16 +2248,20 @@ emit_gmem_resolve(struct fd_ringbuffer *ring, const struct fd4vk_attachment *att
    enum pipe_format format = att->format;
    uint32_t lvl = iv->vk.base_mip_level;
 
+   /* a resolve writes the destination's own format */
+   if (iv->image->vk.samples == 1 && msaa)
+      format = vk_format_to_pipe_format(iv->vk.format);
    if (!util_format_is_depth_or_stencil(format))
       format = util_format_linear(format);
    else
       format = format == PIPE_FORMAT_Z16_UNORM ? PIPE_FORMAT_R8G8_UNORM
                                                : PIPE_FORMAT_R8G8B8A8_UNORM;
 
+   bool resolve = msaa && iv->image->vk.samples == 1;
+
    OUT_PKT0(ring, REG_A4XX_RB_COPY_CONTROL, 4);
    /* bits 0-1: GMEM samples, bit 6: resolve to fewer samples (blob
     * A4xBltDevice::HwExecStore) */
-   bool resolve = msaa && iv->image->vk.samples == 1;
    OUT_RING(ring, msaa | COND(resolve, 0x40) |
                      A4XX_RB_COPY_CONTROL_MODE(RB_COPY_RESOLVE) |
                      A4XX_RB_COPY_CONTROL_GMEM_BASE(att->gmem_base));
@@ -2285,12 +2305,83 @@ emit_tile_depth(struct fd_ringbuffer *ring, const struct fd4vk_gfx_state *g,
                      g->zs.view ? fd4_pipe2depth(g->zs.format) : DEPTH4_NONE));
 }
 
+/* Whether the copy engine can resolve this attachment: not the formats
+ * multisampled images keep in a wider format, and not integer formats
+ * (Vulkan wants sample 0, the hardware averages) */
+static bool
+needs_shader_resolve(const struct fd4vk_attachment *att)
+{
+   enum pipe_format real = vk_format_to_pipe_format(att->resolve->vk.format);
+   return !util_format_is_depth_or_stencil(att->format) &&
+          (att->format != real || util_format_is_pure_integer(att->format));
+}
+
+static void
+shader_resolve(struct fd4vk_cmd_buffer *cmd, struct fd4vk_image_view *ms,
+               struct fd4vk_image_view *dst, VkRect2D area, int32_t dx,
+               int32_t dy)
+{
+   enum pipe_format dfmt = vk_format_to_pipe_format(dst->vk.format);
+   unsigned kind = util_format_is_pure_uint(dfmt) ? 1
+                   : util_format_is_pure_sint(dfmt) ? 2 : 0;
+   VkRenderingAttachmentInfo att = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+      .imageView = fd4vk_image_view_to_handle(dst),
+      .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
+      .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+      .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+   };
+   VkRenderingInfo ri = {
+      .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+      .renderArea = area,
+      .layerCount = 1,
+      .colorAttachmentCount = 1,
+      .pColorAttachments = &att,
+   };
+   fd4vk_CmdBeginRendering(fd4vk_cmd_buffer_to_handle(cmd), &ri);
+
+   struct fd4vk_pipeline *pipeline =
+      fd4vk_pipeline_from_handle(cmd->device->resolve_pipeline[kind]);
+   struct fd_ringbuffer *ring = fd4vk_cs_reserve(cmd, 2400);
+   if (ring) {
+      uint32_t fb_w = area.offset.x + area.extent.width;
+      uint32_t fb_h = area.offset.y + area.extent.height;
+      struct fd4vk_mrt mrt = { .format = dfmt, .decode_srgb = true };
+      emit_program(ring, pipeline->vs, pipeline->fs, 1, &mrt, false, 0, false);
+      emit_internal_state(ring, fb_w, fb_h, 0xf, 0xf);
+      const struct fd4vk_sampler nearest = {
+         .samp = {
+            A4XX_TEX_SAMP_0_XY_MAG(A4XX_TEX_NEAREST) |
+               A4XX_TEX_SAMP_0_XY_MIN(A4XX_TEX_NEAREST) |
+               A4XX_TEX_SAMP_0_WRAP_S(A4XX_TEX_CLAMP_TO_EDGE) |
+               A4XX_TEX_SAMP_0_WRAP_T(A4XX_TEX_CLAMP_TO_EDGE) |
+               A4XX_TEX_SAMP_0_WRAP_R(A4XX_TEX_REPEAT),
+            0,
+         },
+      };
+      struct fd4vk_bound bound;
+      memset(&bound, 0, sizeof(bound));
+      bound.tex[0].iview = ms;
+      bound.samp[0] = (struct fd4vk_sampler *)&nearest;
+      emit_textures(cmd, ring, SB4_FS_TEX, REG_A4XX_TPL1_TP_FS_BORDER_COLOR_BASE_ADDR,
+                    pipeline->fs, pipeline, &bound);
+      uint32_t push[FD4VK_MAX_PUSH_CONSTANTS / 4] = { 0 };
+      push[5] = dx;
+      push[6] = dy;
+      emit_rect(cmd, ring, pipeline, push, fb_w, fb_h, area, 0.0f);
+   }
+   fd4vk_CmdEndRendering(fd4vk_cmd_buffer_to_handle(cmd));
+}
+
 VKAPI_ATTR void VKAPI_CALL
 fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
 {
    VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
    struct fd4vk_gfx_state *g = &cmd->gfx_state;
    struct fd4vk_gmem gmem;
+   struct fd4vk_image_view *sres_ms[FD4VK_MAX_RTS], *sres_dst[FD4VK_MAX_RTS];
+   unsigned sres_count = 0;
+   VkRect2D sres_area = g->area;
 
    if (!g->rendering)
       return;
@@ -2305,6 +2396,18 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
 
    if (!g->area.extent.width || !g->area.extent.height || !gfx_meta_get(cmd))
       goto out;
+
+   /* Resolves the copy engine cannot do run as draws after the pass, from
+    * the samples stored raw */
+   for (unsigned i = 0; i < g->color_count; i++) {
+      if (g->color[i].view && g->color[i].resolve &&
+          needs_shader_resolve(&g->color[i])) {
+         sres_ms[sres_count] = g->color[i].view;
+         sres_dst[sres_count++] = g->color[i].resolve;
+         g->color[i].store = VK_ATTACHMENT_STORE_OP_STORE;
+         g->color[i].resolve = NULL;
+      }
+   }
 
    calc_gmem(cmd, &gmem);
    uint32_t fb_w = g->area.offset.x + g->area.extent.width;
@@ -2601,6 +2704,9 @@ out:
    /* The pass chunks stay alive with the command buffer */
    list_splicetail(&g->pass_chunks, &cmd->retired_chunks);
    list_inithead(&g->pass_chunks);
+
+   for (unsigned i = 0; i < sres_count; i++)
+      shader_resolve(cmd, sres_ms[i], sres_dst[i], sres_area, 0, 0);
 }
 
 /* vkCmdClearAttachments: clear draws inside the pass */
@@ -2822,6 +2928,16 @@ fd4vk_CmdResolveImage2(VkCommandBuffer commandBuffer,
             dview.vk.base_mip_level = r->dstSubresource.mipLevel;
             dview.image = dst;
 
+            enum pipe_format sfmt = vk_format_to_pipe_format(src->vk.format);
+            if (fd4vk_ms_format(sfmt) != sfmt || util_format_is_pure_integer(sfmt)) {
+               if (gfx_meta_get(cmd))
+                  shader_resolve(cmd, &sview, &dview,
+                                 (VkRect2D) { { r->dstOffset.x, r->dstOffset.y },
+                                              { r->extent.width, r->extent.height } },
+                                 r->srcOffset.x - r->dstOffset.x,
+                                 r->srcOffset.y - r->dstOffset.y);
+               continue;
+            }
             VkRenderingAttachmentInfo att = {
                .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
                .imageView = fd4vk_image_view_to_handle(&sview),

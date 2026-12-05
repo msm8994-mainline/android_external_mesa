@@ -49,6 +49,49 @@ fd4vk_sample_format(enum pipe_format format)
                                                : format;
 }
 
+/* The format multisampled images are kept in: GMEM stores samples of
+ * formats under 32 bits wrongly (data duplicated, or a GPU hang), so those
+ * formats get a 32-bit format with the same channel type, the extra
+ * channels hidden by the view swizzle and dropped by resolves. */
+enum pipe_format
+fd4vk_ms_format(enum pipe_format f)
+{
+   switch (f) {
+   case PIPE_FORMAT_R8_UNORM:
+   case PIPE_FORMAT_R8G8_UNORM:
+   case PIPE_FORMAT_B5G6R5_UNORM:
+   case PIPE_FORMAT_R5G6B5_UNORM:
+   case PIPE_FORMAT_B4G4R4A4_UNORM:
+   case PIPE_FORMAT_A4R4G4B4_UNORM:
+   case PIPE_FORMAT_A4B4G4R4_UNORM:
+   case PIPE_FORMAT_R4G4B4A4_UNORM:
+   case PIPE_FORMAT_B5G5R5A1_UNORM:
+   case PIPE_FORMAT_A1R5G5B5_UNORM:
+   case PIPE_FORMAT_R5G5B5A1_UNORM:
+   case PIPE_FORMAT_A1B5G5R5_UNORM:
+      return PIPE_FORMAT_R8G8B8A8_UNORM;
+   case PIPE_FORMAT_R8_SRGB:
+   case PIPE_FORMAT_R8G8_SRGB:
+      return PIPE_FORMAT_R8G8B8A8_SRGB;
+   case PIPE_FORMAT_R8_SNORM:
+   case PIPE_FORMAT_R8G8_SNORM:
+      return PIPE_FORMAT_R8G8B8A8_SNORM;
+   case PIPE_FORMAT_R8_UINT:
+   case PIPE_FORMAT_R8G8_UINT:
+      return PIPE_FORMAT_R8G8B8A8_UINT;
+   case PIPE_FORMAT_R8_SINT:
+   case PIPE_FORMAT_R8G8_SINT:
+      return PIPE_FORMAT_R8G8B8A8_SINT;
+   case PIPE_FORMAT_R16_UNORM: return PIPE_FORMAT_R16G16_UNORM;
+   case PIPE_FORMAT_R16_SNORM: return PIPE_FORMAT_R16G16_SNORM;
+   case PIPE_FORMAT_R16_UINT: return PIPE_FORMAT_R16G16_UINT;
+   case PIPE_FORMAT_R16_SINT: return PIPE_FORMAT_R16G16_SINT;
+   case PIPE_FORMAT_R16_FLOAT: return PIPE_FORMAT_R16G16_FLOAT;
+   default:
+      return f;
+   }
+}
+
 static bool
 fd4vk_storage_format(enum pipe_format format)
 {
@@ -304,6 +347,8 @@ fd4vk_image_layout(struct fd4vk_image *image)
    uint32_t layers_in_level, alignment, size = 0;
 
    memset(l, 0, sizeof(*l));
+   if (image->vk.samples > 1 && !vk_format_is_depth_or_stencil(image->vk.format))
+      format = fd4vk_ms_format(format);
    l->format = format;
    l->width0 = width;
    l->height0 = height;
@@ -557,6 +602,11 @@ fd4vk_image_view_init(struct fd4vk_image_view *view, struct fd4vk_image *image,
 {
    enum pipe_format format = fd4vk_pipe_format(vk_format, aspects);
    const struct fdl_layout *l = &image->layout;
+   enum pipe_format ms_orig = PIPE_FORMAT_NONE;
+   if (image->vk.samples > 1 && fd4vk_ms_format(format) != format) {
+      ms_orig = format;
+      format = fd4vk_ms_format(format);
+   }
    uint32_t lvl = base_level;
 
    view->image = image;
@@ -571,6 +621,16 @@ fd4vk_image_view_init(struct fd4vk_image_view *view, struct fd4vk_image *image,
       pipe_swizzle(swizzle->r), pipe_swizzle(swizzle->g),
       pipe_swizzle(swizzle->b), pipe_swizzle(swizzle->a),
    };
+   if (ms_orig != PIPE_FORMAT_NONE) {
+      /* channels the original format lacks read as 0 (alpha 1) */
+      const struct util_format_description *d = util_format_description(ms_orig);
+      for (unsigned i = 0; i < 4; i++) {
+         if (sw[i] <= PIPE_SWIZZLE_W && d->swizzle[sw[i]] == PIPE_SWIZZLE_0)
+            sw[i] = sw[i] == PIPE_SWIZZLE_W ? PIPE_SWIZZLE_1 : PIPE_SWIZZLE_0;
+         else if (sw[i] <= PIPE_SWIZZLE_W && d->swizzle[sw[i]] == PIPE_SWIZZLE_1)
+            sw[i] = PIPE_SWIZZLE_1;
+      }
+   }
    if (tex_format != format) {
       /* VK B4G4R4A4 read through the B4G4R4A4 (pipe order) decoder */
       static const unsigned pre[4] = { PIPE_SWIZZLE_Y, PIPE_SWIZZLE_X,

@@ -100,6 +100,7 @@ struct fd4vk_device {
    VkPipeline clear_pipeline;
    VkPipeline restore_pipeline[3]; /* float, uint, sint */
    VkPipeline blit_pipeline[3];
+   VkPipeline resolve_pipeline[3]; /* shader resolves: float, uint, sint */
 };
 
 struct fd4vk_device_memory {
@@ -307,6 +308,7 @@ void fd4vk_cmd_bind_graphics_pipeline(struct fd4vk_cmd_buffer *cmd,
 bool fd4vk_external_memory_props(VkExternalMemoryHandleTypeFlagBits type,
                                  VkExternalMemoryProperties *props);
 
+enum pipe_format fd4vk_ms_format(enum pipe_format f);
 enum pipe_format fd4vk_pipe_format(VkFormat vk_format,
                                    VkImageAspectFlags aspect);
 uint64_t fd4vk_image_offset(const struct fd4vk_image *image, uint32_t level,
