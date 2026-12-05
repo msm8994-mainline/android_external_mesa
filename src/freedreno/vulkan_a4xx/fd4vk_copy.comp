@@ -60,5 +60,12 @@ void main()
 		value |= byte << (j * 8u);
 		bmask |= 0xffu << (j * 8u);
 	}
-	d[k] = bmask == 0xffffffffu ? value : (d[k] & ~bmask) | value;
+	if (bmask == 0xffffffffu) {
+		d[k] = value;
+		return;
+	}
+	/* rows narrower than a dword share it with their neighbours: merge
+	 * this row's bytes atomically, the other invocations own the rest */
+	atomicAnd(d[k], ~bmask);
+	atomicOr(d[k], value);
 }
