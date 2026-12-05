@@ -489,6 +489,22 @@ lower_tex_deref(nir_builder *b, nir_tex_instr *tex, void *data)
    return progress;
 }
 
+/* gl_DeviceIndex: one GPU, always 0. Lowered before nir_lower_system_values,
+ * which does not handle it */
+static bool
+lower_device_index(nir_builder *b, nir_intrinsic_instr *intr, void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_load_deref)
+      return false;
+   nir_variable *var = nir_deref_instr_get_variable(nir_src_as_deref(intr->src[0]));
+   if (!var || var->data.mode != nir_var_system_value ||
+       var->data.location != SYSTEM_VALUE_DEVICE_INDEX)
+      return false;
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def_replace(&intr->def, nir_imm_intN_t(b, 0, intr->def.bit_size));
+   return true;
+}
+
 /* Multisampled images are stored with the 4 samples of a pixel side by
  * side, and their texture descriptors are 4x as wide: sample s of (x, y)
  * is texel (4x + s, y). */
@@ -862,6 +878,8 @@ fd4vk_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
                shared_var_info);
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
                nir_address_format_32bit_offset);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_device_index,
+               nir_metadata_control_flow, NULL);
       NIR_PASS(_, nir, nir_lower_system_values);
       NIR_PASS(_, nir, nir_lower_compute_system_values, NULL);
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_subgroup_trivial,
