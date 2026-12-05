@@ -91,6 +91,38 @@ lower_sample_pos(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    }
 }
 
+/* Alpha to coverage, on the output variables before I/O lowering: the
+ * lowest round(alpha * samples) samples stay covered, through the FS
+ * sample mask output (which the hardware honours) */
+static bool
+lower_alpha_to_coverage(nir_shader *nir, unsigned samples)
+{
+   nir_variable *color = nir_find_variable_with_location(nir, nir_var_shader_out,
+                                                         FRAG_RESULT_DATA0);
+   if (!color || glsl_get_vector_elements(glsl_without_array(color->type)) < 4)
+      return false;
+   nir_variable *smask = nir_find_variable_with_location(nir, nir_var_shader_out,
+                                                         FRAG_RESULT_SAMPLE_MASK);
+   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
+   nir_builder b = nir_builder_at(nir_after_impl(impl));
+
+   nir_def *alpha = nir_fsat(&b, nir_f2f32(&b, nir_channel(&b, nir_load_var(&b, color), 3)));
+   nir_def *n = nir_f2i32(&b, nir_fadd_imm(&b, nir_fmul_imm(&b, alpha, samples), 0.5f));
+   nir_def *mask = nir_inot(&b, nir_ishl(&b, nir_imm_int(&b, -1), n));
+
+   if (smask) {
+      nir_deref_instr *d = nir_build_deref_var(&b, smask);
+      if (glsl_type_is_array(smask->type))
+         d = nir_build_deref_array_imm(&b, d, 0);
+      nir_store_deref(&b, d, nir_iand(&b, nir_load_deref(&b, d), mask), 1);
+   } else {
+      smask = nir_variable_create(nir, nir_var_shader_out, glsl_int_type(), "a2c_mask");
+      smask->data.location = FRAG_RESULT_SAMPLE_MASK;
+      nir_store_var(&b, smask, mask, 1);
+   }
+   return nir_progress(true, impl, nir_metadata_none);
+}
+
 /* NIR of a graphics stage, lowered like compute shaders plus I/O */
 static nir_shader *
 gfx_stage_to_nir(struct fd4vk_device *device, struct fd4vk_pipeline *pipeline,
@@ -122,6 +154,8 @@ gfx_stage_to_nir(struct fd4vk_device *device, struct fd4vk_pipeline *pipeline,
       };
       NIR_PASS(_, nir, nir_lower_sysvals_to_varyings, &sysvals);
    }
+   if (nir->info.stage == MESA_SHADER_FRAGMENT && pipeline->alpha_to_coverage)
+      NIR_PASS(_, nir, lower_alpha_to_coverage, pipeline->raster_samples);
    NIR_PASS(_, nir, nir_lower_system_values);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_view_index,
             nir_metadata_control_flow, NULL);
@@ -199,51 +233,6 @@ gfx_variant(struct fd4vk_device *device, struct ir3_shader *shader,
    return v;
 }
 
-/* Alpha to coverage: the lowest round(alpha * samples) samples stay
- * covered, through the FS sample mask output (which the hardware honours) */
-static bool
-lower_alpha_to_coverage(nir_shader *nir, unsigned samples)
-{
-   nir_function_impl *impl = nir_shader_get_entrypoint(nir);
-   nir_intrinsic_instr *color = NULL, *smask = NULL;
-
-   nir_foreach_block(block, impl) {
-      nir_foreach_instr(instr, block) {
-         if (instr->type != nir_instr_type_intrinsic)
-            continue;
-         nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
-         if (intr->intrinsic != nir_intrinsic_store_output)
-            continue;
-         nir_io_semantics sem = nir_intrinsic_io_semantics(intr);
-         if (sem.location == FRAG_RESULT_DATA0 && !sem.dual_source_blend_index &&
-             intr->src[0].ssa->num_components == 4)
-            color = intr;
-         else if (sem.location == FRAG_RESULT_SAMPLE_MASK)
-            smask = intr;
-      }
-   }
-   if (!color)
-      return false;
-
-   nir_builder b = nir_builder_at(nir_after_instr(&color->instr));
-   nir_def *alpha = nir_fsat(&b, nir_f2f32(&b, nir_channel(&b, color->src[0].ssa, 3)));
-   nir_def *n = nir_f2i32(&b, nir_fadd_imm(&b, nir_fmul_imm(&b, alpha, samples), 0.5f));
-   nir_def *mask = nir_imm_int(&b, -1);
-   mask = nir_inot(&b, nir_ishl(&b, mask, n));
-
-   if (smask) {
-      b.cursor = nir_before_instr(&smask->instr);
-      nir_src_rewrite(&smask->src[0], nir_iand(&b, smask->src[0].ssa, mask));
-   } else {
-      nir_io_semantics sem = { .location = FRAG_RESULT_SAMPLE_MASK, .num_slots = 1 };
-      nir_store_output(&b, mask, nir_imm_int(&b, 0), .base = nir->num_outputs++,
-                       .write_mask = 1, .src_type = nir_type_int32,
-                       .io_semantics = sem);
-      nir->info.outputs_written |= BITFIELD64_BIT(FRAG_RESULT_SAMPLE_MASK);
-   }
-   return nir_progress(true, impl, nir_metadata_control_flow);
-}
-
 /* Compile the stages of a graphics pipeline; mapping and push constants
  * come from the layout, as for compute */
 static VkResult
@@ -261,6 +250,7 @@ gfx_pipeline_compile(struct fd4vk_device *device,
    pipeline->is_graphics = true;
    pipeline_layout_init(pipeline, layout, compiler, &options);
    pipeline->raster_samples = ms ? ms->rasterizationSamples : 1;
+   pipeline->alpha_to_coverage = ms && ms->alphaToCoverageEnable;
    pipeline->per_sample = ms && ms->sampleShadingEnable &&
                           ms->minSampleShading * pipeline->raster_samples > 1.0f;
 
@@ -273,10 +263,6 @@ gfx_pipeline_compile(struct fd4vk_device *device,
       ralloc_free(vs);
       return result;
    }
-
-   /* Alpha to coverage: the FS writes the sample mask from alpha */
-   if (ms && ms->alphaToCoverageEnable)
-      NIR_PASS(_, fs, lower_alpha_to_coverage, ms->rasterizationSamples);
 
    pipeline->vs_shader = ir3_shader_from_nir(compiler, vs, &options, NULL);
    pipeline->fs_shader = ir3_shader_from_nir(compiler, fs, &options, NULL);
@@ -1137,7 +1123,7 @@ emit_draw_state(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
    bool z_test = g->has_depth && dyn->ds.depth.test_enable;
    bool z_write = z_test && dyn->ds.depth.write_enable;
    bool s_test = g->has_stencil && dyn->ds.stencil.test_enable;
-   bool fragz = fp->no_earlyz || fp->has_kill || fp->writes_pos;
+   bool fragz = fp->no_earlyz || fp->has_kill || fp->writes_pos || fp->writes_smask;
    bool latez = !fp->fs.early_fragment_tests && fragz;
    bool clamp = dyn->rs.depth_clamp_enable;
 

@@ -94,6 +94,7 @@ struct fd4vk_pipeline {
    /* sample rate shading forced by minSampleShading */
    bool per_sample;
    uint32_t raster_samples;
+   bool alpha_to_coverage;
    uint32_t set_count;
    /* First const register (vec4) of the push constants */
    uint32_t push_base_vec4, push_size_vec4;
