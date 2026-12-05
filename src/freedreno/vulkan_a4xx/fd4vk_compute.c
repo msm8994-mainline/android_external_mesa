@@ -23,6 +23,7 @@
 #include "nir/nir_builder.h"
 #include "spirv/nir_spirv.h"
 #include "vk_descriptor_set_layout.h"
+#include "vk_descriptor_update_template.h"
 #include "vk_format.h"
 #include "vk_pipeline.h"
 #include "vk_pipeline_layout.h"
@@ -392,6 +393,35 @@ fd4vk_UpdateDescriptorSets(VkDevice _device, uint32_t writeCount,
    }
 }
 
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_UpdateDescriptorSetWithTemplate(VkDevice _device,
+                                      VkDescriptorSet descriptorSet,
+                                      VkDescriptorUpdateTemplate descriptorUpdateTemplate,
+                                      const void *pData)
+{
+   VK_FROM_HANDLE(vk_descriptor_update_template, templ, descriptorUpdateTemplate);
+
+   for (uint32_t i = 0; i < templ->entry_count; i++) {
+      const struct vk_descriptor_template_entry *e = &templ->entries[i];
+
+      for (uint32_t j = 0; j < e->array_count; j++) {
+         const void *p = (const char *)pData + e->offset + j * e->stride;
+         VkWriteDescriptorSet w = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = descriptorSet,
+            .dstBinding = e->binding,
+            .dstArrayElement = e->array_element + j,
+            .descriptorCount = 1,
+            .descriptorType = e->type,
+            .pImageInfo = p,
+            .pBufferInfo = p,
+            .pTexelBufferView = p,
+         };
+         fd4vk_UpdateDescriptorSets(_device, 1, &w, 0, NULL);
+      }
+   }
+}
+
 /* SPIR-V to ir3 */
 
 struct lower_desc_state {
@@ -480,6 +510,31 @@ lower_image_deref(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    if (offset)
       def = nir_iadd(b, def, offset);
    nir_rewrite_image_intrinsic(intr, def, false);
+
+   /* 1D images are laid out as 2D images one texel high: address them as
+    * such (layer in z), as the 1D paths miss the layer stride and the first
+    * texel through ISAM */
+   if (nir_intrinsic_image_dim(intr) == GLSL_SAMPLER_DIM_1D &&
+       intr->intrinsic != nir_intrinsic_image_size &&
+       intr->intrinsic != nir_intrinsic_image_samples) {
+      bool array = nir_intrinsic_image_array(intr);
+      nir_def *c = intr->src[1].ssa;
+      nir_def *zero = nir_imm_intN_t(b, 0, c->bit_size);
+      nir_def *nc = nir_vec4(b, nir_channel(b, c, 0), zero,
+                             array ? nir_channel(b, c, 1) : zero, zero);
+      nir_src_rewrite(&intr->src[1], nc);
+      nir_intrinsic_set_image_dim(intr, GLSL_SAMPLER_DIM_2D);
+   }
+
+   /* A4XX LDGB only reads single component 32-bit images: load the other
+    * formats through the texture unit (ISAM), which converts. */
+   if (intr->intrinsic == nir_intrinsic_image_load) {
+      enum pipe_format f = nir_intrinsic_format(intr);
+      if (f != PIPE_FORMAT_R32_UINT && f != PIPE_FORMAT_R32_SINT &&
+          f != PIPE_FORMAT_R32_FLOAT && f != PIPE_FORMAT_NONE)
+         nir_intrinsic_set_access(intr, nir_intrinsic_access(intr) |
+                                           ACCESS_CAN_REORDER);
+   }
    return true;
 }
 

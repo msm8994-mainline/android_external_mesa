@@ -134,6 +134,32 @@ fd4vk_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_external_memory = true,
       .KHR_external_memory_fd = true,
       .EXT_external_memory_dma_buf = true,
+      /* Promoted to 1.1 */
+      .KHR_descriptor_update_template = true,
+      .KHR_maintenance2 = true,
+      .KHR_maintenance3 = true,
+      .KHR_multiview = true,
+      .KHR_relaxed_block_layout = true,
+      .KHR_shader_draw_parameters = true,
+      .KHR_storage_buffer_storage_class = true,
+      /* Promoted to 1.2 */
+      .KHR_create_renderpass2 = true,
+      .KHR_depth_stencil_resolve = true,
+      .KHR_driver_properties = true,
+      .KHR_image_format_list = true,
+      .KHR_imageless_framebuffer = true,
+      .KHR_sampler_mirror_clamp_to_edge = true,
+      .KHR_separate_depth_stencil_layouts = true,
+      .KHR_shader_float_controls = true,
+      .KHR_shader_subgroup_extended_types = true,
+      .KHR_spirv_1_4 = true,
+      .KHR_timeline_semaphore = true,
+      .KHR_uniform_buffer_standard_layout = true,
+      .EXT_host_query_reset = true,
+      .EXT_separate_stencil_usage = true,
+      /* Promoted to 1.3 */
+      .KHR_copy_commands2 = true,
+      .KHR_dynamic_rendering = true,
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
       .ANDROID_native_buffer = true,
 #endif
@@ -168,6 +194,15 @@ fd4vk_get_features(struct vk_features *f)
       /* Vulkan 1.1 */
       .multiview = true,
       .shaderDrawParameters = true,
+
+      /* Vulkan 1.2 */
+      .samplerMirrorClampToEdge = true,
+      .imagelessFramebuffer = true,
+      .uniformBufferStandardLayout = true,
+      .shaderSubgroupExtendedTypes = true,
+      .separateDepthStencilLayouts = true,
+      .hostQueryReset = true,
+      .timelineSemaphore = true,
 
       .synchronization2 = true,
       .dynamicRendering = true,
@@ -231,9 +266,9 @@ fd4vk_get_properties(struct fd4vk_physical_device *pdev,
       .subTexelPrecisionBits = 4,
       .mipmapPrecisionBits = 4,
       .maxDrawIndexedIndexValue = UINT32_MAX,
-      .maxDrawIndirectCount = 1,
+      .maxDrawIndirectCount = UINT32_MAX,
       .maxSamplerLodBias = 2.0f,
-      .maxSamplerAnisotropy = 1.0f,
+      .maxSamplerAnisotropy = 16.0f,
       .maxViewports = 1,
       .maxViewportDimensions = { 16384, 16384 },
       .viewportBoundsRange = { -32768.0f, 32767.0f },
@@ -278,7 +313,23 @@ fd4vk_get_properties(struct fd4vk_physical_device *pdev,
       .protectedNoFault = false,
       .maxPerSetDescriptors = 1024,
       .maxMemoryAllocationSize = 1ull << 31,
+
+      /* Vulkan 1.2 */
+      .driverID = VK_DRIVER_ID_MESA_TURNIP,
+      .conformanceVersion = { 1, 4, 0, 0 },
+      .denormBehaviorIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL,
+      .roundingModeIndependence = VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL,
+      .supportedDepthResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+      .supportedStencilResolveModes = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT,
+      .independentResolveNone = true,
+      .independentResolve = true,
+      .filterMinmaxSingleComponentFormats = false,
+      .filterMinmaxImageComponentMapping = false,
+      .maxTimelineSemaphoreValueDifference = UINT64_MAX,
+      .framebufferIntegerColorSampleCounts = VK_SAMPLE_COUNT_1_BIT,
    };
+   snprintf(p->driverName, sizeof(p->driverName), "fd4vk");
+   snprintf(p->driverInfo, sizeof(p->driverInfo), "Mesa " PACKAGE_VERSION);
 
    snprintf(p->deviceName, sizeof(p->deviceName), "Adreno (TM) %u",
             pdev->dev_id.gpu_id);
@@ -796,4 +847,25 @@ fd4vk_BindBufferMemory2(VkDevice _device, uint32_t bindInfoCount,
       buffer->offset = pBindInfos[i].memoryOffset;
    }
    return VK_SUCCESS;
+}
+
+/* Vulkan 1.2 core entry points of bufferDeviceAddress, which is not exposed:
+ * they must resolve, but cannot be called validly */
+VKAPI_ATTR VkDeviceAddress VKAPI_CALL
+fd4vk_GetBufferDeviceAddress(VkDevice device, const VkBufferDeviceAddressInfo *pInfo)
+{
+   return 0;
+}
+
+VKAPI_ATTR uint64_t VKAPI_CALL
+fd4vk_GetBufferOpaqueCaptureAddress(VkDevice device, const VkBufferDeviceAddressInfo *pInfo)
+{
+   return 0;
+}
+
+VKAPI_ATTR uint64_t VKAPI_CALL
+fd4vk_GetDeviceMemoryOpaqueCaptureAddress(VkDevice device,
+                                          const VkDeviceMemoryOpaqueCaptureAddressInfo *pInfo)
+{
+   return 0;
 }

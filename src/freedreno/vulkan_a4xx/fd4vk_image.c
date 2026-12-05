@@ -40,6 +40,41 @@ fd4vk_pipe_format(VkFormat vk_format, VkImageAspectFlags aspect)
    }
 }
 
+/* The format the texture unit decodes: VK_FORMAT_B4G4R4A4_UNORM_PACK16 has
+ * no A4XX format of its own, and is read as B4G4R4A4 with a swizzle */
+static enum pipe_format
+fd4vk_sample_format(enum pipe_format format)
+{
+   return format == PIPE_FORMAT_A4R4G4B4_UNORM ? PIPE_FORMAT_B4G4R4A4_UNORM
+                                               : format;
+}
+
+static bool
+fd4vk_storage_format(enum pipe_format format)
+{
+   switch (format) {
+   case PIPE_FORMAT_R8G8B8A8_UNORM:
+   case PIPE_FORMAT_R8G8B8A8_SNORM:
+   case PIPE_FORMAT_R8G8B8A8_UINT:
+   case PIPE_FORMAT_R8G8B8A8_SINT:
+   case PIPE_FORMAT_R16G16B16A16_UINT:
+   case PIPE_FORMAT_R16G16B16A16_SINT:
+   case PIPE_FORMAT_R16G16B16A16_FLOAT:
+   case PIPE_FORMAT_R32_UINT:
+   case PIPE_FORMAT_R32_SINT:
+   case PIPE_FORMAT_R32_FLOAT:
+   case PIPE_FORMAT_R32G32_UINT:
+   case PIPE_FORMAT_R32G32_SINT:
+   case PIPE_FORMAT_R32G32_FLOAT:
+   case PIPE_FORMAT_R32G32B32A32_UINT:
+   case PIPE_FORMAT_R32G32B32A32_SINT:
+   case PIPE_FORMAT_R32G32B32A32_FLOAT:
+      return true;
+   default:
+      return false;
+   }
+}
+
 static bool
 fd4vk_format_is_color_renderable(enum pipe_format format)
 {
@@ -76,7 +111,7 @@ fd4vk_image_features(VkFormat vk_format)
    enum pipe_format sample_format =
       vk_format_is_depth_or_stencil(vk_format)
          ? fd4vk_pipe_format(vk_format, VK_IMAGE_ASPECT_DEPTH_BIT)
-         : format;
+         : fd4vk_sample_format(format);
 
    if (fd4_pipe2tex(sample_format) != TFMT4_NONE) {
       f |= VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
@@ -102,15 +137,15 @@ fd4vk_image_features(VkFormat vk_format)
    if (vk_format_is_depth_or_stencil(vk_format) && fd4vk_format_is_depth(format))
       f |= VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT;
 
-   /* Storage images: the 32-bit single component formats ES 3.1 needs */
+   /* Storage images: the formats ES 3.1 and Vulkan require */
+   if (fd4vk_storage_format(format))
+      f |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT;
    if (format == PIPE_FORMAT_R32_UINT || format == PIPE_FORMAT_R32_SINT ||
        format == PIPE_FORMAT_R32_FLOAT)
-      f |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT |
-           VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT |
-           VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
+      f |= VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT |
            VK_FORMAT_FEATURE_2_STORAGE_WRITE_WITHOUT_FORMAT_BIT;
-   if (format == PIPE_FORMAT_R32_FLOAT)
-      f &= ~VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT;
+   if (format == PIPE_FORMAT_R32_UINT || format == PIPE_FORMAT_R32_SINT)
+      f |= VK_FORMAT_FEATURE_2_STORAGE_IMAGE_ATOMIC_BIT;
 
    return f;
 }
@@ -129,8 +164,7 @@ fd4vk_buffer_features(VkFormat vk_format)
       f |= VK_FORMAT_FEATURE_2_VERTEX_BUFFER_BIT;
    if (fd4_pipe2tex(format) != TFMT4_NONE)
       f |= VK_FORMAT_FEATURE_2_UNIFORM_TEXEL_BUFFER_BIT;
-   if (format == PIPE_FORMAT_R32_UINT || format == PIPE_FORMAT_R32_SINT ||
-       format == PIPE_FORMAT_R32_FLOAT)
+   if (fd4vk_storage_format(format))
       f |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_BIT;
    if (format == PIPE_FORMAT_R32_UINT || format == PIPE_FORMAT_R32_SINT)
       f |= VK_FORMAT_FEATURE_2_STORAGE_TEXEL_BUFFER_ATOMIC_BIT;
@@ -191,8 +225,10 @@ fd4vk_GetPhysicalDeviceImageFormatProperties2(
    if ((usage & VK_IMAGE_USAGE_STORAGE_BIT) &&
        !(f & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
-   if ((usage & (VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT |
-                 VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT)) &&
+   if ((usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) &&
+       !(f & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT))
+      return VK_ERROR_FORMAT_NOT_SUPPORTED;
+   if ((usage & VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) &&
        !(f & (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
               VK_FORMAT_FEATURE_2_DEPTH_STENCIL_ATTACHMENT_BIT)))
       return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -213,7 +249,8 @@ fd4vk_GetPhysicalDeviceImageFormatProperties2(
    case VK_IMAGE_TYPE_3D:
       if (vk_format_is_depth_or_stencil(info->format))
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
-      p->maxExtent = (VkExtent3D) { 2048, 2048, 2048 };
+      max = 2048;
+      p->maxExtent = (VkExtent3D) { max, max, max };
       p->maxArrayLayers = 1;
       break;
    default:
@@ -519,13 +556,23 @@ fd4vk_image_view_init(struct fd4vk_image_view *view, struct fd4vk_image *image,
    view->layers = layers;
    view->offset = fd4vk_image_offset(image, lvl, base_layer);
 
-   uint32_t swiz = fd4_tex_swiz(format, pipe_swizzle(swizzle->r),
-                                pipe_swizzle(swizzle->g),
-                                pipe_swizzle(swizzle->b),
-                                pipe_swizzle(swizzle->a));
+   enum pipe_format tex_format = fd4vk_sample_format(format);
+   unsigned sw[4] = {
+      pipe_swizzle(swizzle->r), pipe_swizzle(swizzle->g),
+      pipe_swizzle(swizzle->b), pipe_swizzle(swizzle->a),
+   };
+   if (tex_format != format) {
+      /* VK B4G4R4A4 read through the B4G4R4A4 (pipe order) decoder */
+      static const unsigned pre[4] = { PIPE_SWIZZLE_Y, PIPE_SWIZZLE_X,
+                                       PIPE_SWIZZLE_W, PIPE_SWIZZLE_Z };
+      for (unsigned i = 0; i < 4; i++)
+         if (sw[i] <= PIPE_SWIZZLE_W)
+            sw[i] = pre[sw[i]];
+   }
+   uint32_t swiz = fd4_tex_swiz(tex_format, sw[0], sw[1], sw[2], sw[3]);
 
    view->tex[0] = A4XX_TEX_CONST_0_TYPE(tex_type(view_type)) |
-                  A4XX_TEX_CONST_0_FMT(fd4_pipe2tex(format)) |
+                  A4XX_TEX_CONST_0_FMT(fd4_pipe2tex(tex_format)) |
                   A4XX_TEX_CONST_0_MIPLVLS(levels - 1) | swiz |
                   COND(util_format_is_srgb(format), A4XX_TEX_CONST_0_SRGB);
    view->tex[1] = A4XX_TEX_CONST_1_WIDTH(u_minify(image->vk.extent.width, lvl)) |

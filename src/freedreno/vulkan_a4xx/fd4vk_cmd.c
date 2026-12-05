@@ -6,8 +6,10 @@
  */
 
 #include <unistd.h>
+#include <xf86drm.h>
 
 #include "fd4vk_private.h"
+#include "vk_drm_syncobj.h"
 
 #include "util/half_float.h"
 #include "util/u_math.h"
@@ -332,6 +334,25 @@ fd4vk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
 
 /* Queue */
 
+/* A timeline point signalled by the fence of a submit */
+static VkResult
+signal_timeline_point(struct fd4vk_device *device, struct vk_sync *sync,
+                      uint64_t value, int fence_fd)
+{
+   struct vk_drm_syncobj *sobj = vk_sync_as_drm_syncobj(sync);
+   int fd = device->pdev->fd;
+   uint32_t tmp;
+
+   if (!sobj || drmSyncobjCreate(fd, 0, &tmp))
+      return vk_errorf(device, VK_ERROR_UNKNOWN, "timeline signal");
+   int ret = drmSyncobjImportSyncFile(fd, tmp, fence_fd);
+   if (!ret)
+      ret = drmSyncobjTransfer(fd, sobj->syncobj, value, tmp, 0, 0);
+   drmSyncobjDestroy(fd, tmp);
+   return ret ? vk_errorf(device, VK_ERROR_UNKNOWN, "timeline signal: %m")
+              : VK_SUCCESS;
+}
+
 VkResult
 fd4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 {
@@ -385,11 +406,14 @@ fd4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 
    for (uint32_t i = 0; i < submit->signal_count; i++) {
       struct vk_sync *sync = submit->signals[i].sync;
+      uint64_t value = submit->signals[i].signal_value;
 
-      if (fence_fd >= 0)
-         result = vk_sync_import_sync_file(&device->vk, sync, fence_fd);
+      if (fence_fd < 0)
+         result = vk_sync_signal(&device->vk, sync, value);
+      else if (sync->flags & VK_SYNC_IS_TIMELINE)
+         result = signal_timeline_point(device, sync, value, fence_fd);
       else
-         result = vk_sync_signal(&device->vk, sync, 0);
+         result = vk_sync_import_sync_file(&device->vk, sync, fence_fd);
       if (result != VK_SUCCESS)
          break;
    }
