@@ -617,9 +617,12 @@ fd4vk_image_view_init(struct fd4vk_image_view *view, struct fd4vk_image *image,
    view->offset = fd4vk_image_offset(image, lvl, base_layer);
 
    enum pipe_format tex_format = fd4vk_sample_format(format);
+   /* IDENTITY (internal views pass a zeroed mapping) is the channel itself */
    unsigned sw[4] = {
-      pipe_swizzle(swizzle->r), pipe_swizzle(swizzle->g),
-      pipe_swizzle(swizzle->b), pipe_swizzle(swizzle->a),
+      swizzle->r ? pipe_swizzle(swizzle->r) : PIPE_SWIZZLE_X,
+      swizzle->g ? pipe_swizzle(swizzle->g) : PIPE_SWIZZLE_Y,
+      swizzle->b ? pipe_swizzle(swizzle->b) : PIPE_SWIZZLE_Z,
+      swizzle->a ? pipe_swizzle(swizzle->a) : PIPE_SWIZZLE_W,
    };
    if (ms_orig != PIPE_FORMAT_NONE) {
       /* channels the original format lacks read as 0 (alpha 1) */
