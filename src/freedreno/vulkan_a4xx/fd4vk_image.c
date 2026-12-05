@@ -121,6 +121,9 @@ fd4vk_storage_format(enum pipe_format format)
 static bool
 fd4vk_format_is_color_renderable(enum pipe_format format)
 {
+   /* R8 and R8G8 sRGB render targets are written without the sRGB encode */
+   if (format == PIPE_FORMAT_R8_SRGB || format == PIPE_FORMAT_R8G8_SRGB)
+      return false;
    return fd4_pipe2color(format) != RB4_NONE;
 }
 
