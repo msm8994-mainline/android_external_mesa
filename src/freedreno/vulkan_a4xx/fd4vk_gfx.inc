@@ -187,6 +187,7 @@ gfx_stage_to_nir(struct fd4vk_device *device, struct fd4vk_pipeline *pipeline,
             nir_metadata_control_flow, pipeline);
    NIR_PASS(_, nir, nir_shader_tex_pass, lower_tex_ms,
             nir_metadata_control_flow, NULL);
+   fd4vk_lower_gather_offsets(nir);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_image_deref,
             nir_metadata_control_flow, pipeline);
    NIR_PASS(_, nir, nir_remove_dead_variables, nir_var_uniform | nir_var_image,

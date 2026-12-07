@@ -530,6 +530,40 @@ lower_device_index(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 /* Multisampled images are stored with the 4 samples of a pixel side by
  * side, and their texture descriptors are 4x as wide: sample s of (x, y)
  * is texel (4x + s, y). */
+/* Gathers the texture unit cannot offset itself: it takes only an
+ * immediate offset in -8..7, so other offsets (non-constant ones, and the
+ * wider gather offset range) are moved into the coordinate in texels of the
+ * base level. ConstOffsets are split into four gathers first. */
+bool
+fd4vk_dynamic_gather_offset(const nir_instr *instr, const void *data)
+{
+   const nir_tex_instr *tex = nir_instr_as_tex(instr);
+   if (tex->op != nir_texop_tg4)
+      return false;
+   int i = nir_tex_instr_src_index(tex, nir_tex_src_offset);
+   if (i < 0)
+      return false;
+   if (!nir_src_is_const(tex->src[i].src))
+      return true;
+   for (unsigned c = 0; c < nir_src_num_components(tex->src[i].src); c++) {
+      int64_t o = nir_src_comp_as_int(tex->src[i].src, c);
+      if (o < -8 || o > 7)
+         return true;
+   }
+   return false;
+}
+
+void
+fd4vk_lower_gather_offsets(nir_shader *nir)
+{
+   const nir_lower_tex_options split = { .lower_tg4_offsets = true };
+   const nir_lower_tex_options offsets = {
+      .lower_offset_filter = fd4vk_dynamic_gather_offset,
+   };
+   NIR_PASS(_, nir, nir_lower_tex, &split);
+   NIR_PASS(_, nir, nir_lower_tex, &offsets);
+}
+
 static bool
 lower_tex_ms(nir_builder *b, nir_tex_instr *tex, void *data)
 {
@@ -967,6 +1001,7 @@ fd4vk_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
                nir_metadata_control_flow, pipeline);
       NIR_PASS(_, nir, nir_shader_tex_pass, lower_tex_ms,
                nir_metadata_control_flow, NULL);
+      fd4vk_lower_gather_offsets(nir);
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_image_deref,
                nir_metadata_control_flow, pipeline);
       NIR_PASS(_, nir, nir_remove_dead_variables,

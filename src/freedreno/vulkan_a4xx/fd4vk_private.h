@@ -393,4 +393,9 @@ void *fd4vk_cmd_upload(struct fd4vk_cmd_buffer *cmd, uint32_t size,
 void fd4vk_cmd_buffer_emit_ibs(struct fd4vk_cmd_buffer *cmd,
                                struct fd_ringbuffer *primary);
 
+struct nir_instr;
+struct nir_shader;
+bool fd4vk_dynamic_gather_offset(const struct nir_instr *instr, const void *data);
+void fd4vk_lower_gather_offsets(struct nir_shader *nir);
+
 #endif /* FD4VK_PRIVATE_H */
