@@ -23,6 +23,7 @@
 #include "vk_sampler.h"
 #include "vk_sync.h"
 #include "vk_util.h"
+#include "vk_ycbcr_conversion.h"
 
 #include "util/list.h"
 #include "util/simple_mtx.h"
@@ -205,6 +206,9 @@ struct fd4vk_sampler {
    struct vk_sampler vk;
    uint32_t samp[2];
    bool needs_border;
+   /* The conversion the shader applies, or NULL */
+   const struct vk_ycbcr_conversion_state *ycbcr;
+   struct vk_ycbcr_conversion_state ycbcr_state;
    uint8_t border[FD4VK_BORDER_SIZE] __attribute__((aligned(16)));
 };
 
@@ -354,6 +358,7 @@ bool fd4vk_external_memory_props(VkExternalMemoryHandleTypeFlagBits type,
                                  VkExternalMemoryProperties *props);
 
 enum pipe_format fd4vk_ms_format(enum pipe_format f);
+bool fd4vk_format_is_packed_422(VkFormat vk_format);
 enum pipe_format fd4vk_pipe_format(VkFormat vk_format,
                                    VkImageAspectFlags aspect);
 uint64_t fd4vk_image_offset(const struct fd4vk_image *image, uint32_t level,

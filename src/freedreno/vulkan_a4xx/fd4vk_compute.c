@@ -784,9 +784,7 @@ shared_var_info(const struct glsl_type *type, unsigned *size, unsigned *align)
 static const struct vk_ycbcr_conversion_state *
 fd4vk_sampler_ycbcr(const struct fd4vk_sampler *sampler)
 {
-   if (!sampler || !sampler->vk.ycbcr_conversion)
-      return NULL;
-   return &sampler->vk.ycbcr_conversion->state;
+   return sampler ? sampler->ycbcr : NULL;
 }
 
 /* Textures per element of a binding: one per plane of the formats its

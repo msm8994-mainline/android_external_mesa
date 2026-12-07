@@ -41,12 +41,34 @@ fd4vk_pipe_format(VkFormat vk_format, VkImageAspectFlags aspect)
 }
 
 /* The format the texture unit decodes: VK_FORMAT_B4G4R4A4_UNORM_PACK16 has
- * no A4XX format of its own, and is read as B4G4R4A4 with a swizzle */
+ * no A4XX format of its own, and is read as B4G4R4A4 with a swizzle; the
+ * 10- and 12-bit formats in 16-bit containers (MSB aligned) read as 16-bit
+ * UNORM */
 static enum pipe_format
 fd4vk_sample_format(enum pipe_format format)
 {
-   return format == PIPE_FORMAT_A4R4G4B4_UNORM ? PIPE_FORMAT_B4G4R4A4_UNORM
-                                               : format;
+   switch (format) {
+   case PIPE_FORMAT_A4R4G4B4_UNORM:
+      return PIPE_FORMAT_B4G4R4A4_UNORM;
+   case PIPE_FORMAT_X6R10_UNORM:
+   case PIPE_FORMAT_X4R12_UNORM:
+      return PIPE_FORMAT_R16_UNORM;
+   case PIPE_FORMAT_X6R10X6G10_UNORM:
+   case PIPE_FORMAT_X4R12X4G12_UNORM:
+      return PIPE_FORMAT_R16G16_UNORM;
+   default:
+      return format;
+   }
+}
+
+/* Packed 4:2:2 Y'CbCr, which the texture unit has no format for: sampled as
+ * two planes on the same memory, luma through an R8G8 view of the full
+ * width and chroma through an R8G8B8A8 view of half the width */
+bool
+fd4vk_format_is_packed_422(VkFormat vk_format)
+{
+   return vk_format == VK_FORMAT_G8B8G8R8_422_UNORM ||
+          vk_format == VK_FORMAT_B8G8R8G8_422_UNORM;
 }
 
 /* The format multisampled images are kept in: GMEM stores samples of
@@ -133,18 +155,30 @@ fd4vk_format_is_depth(enum pipe_format format)
    return fd4_pipe2depth(format) != (enum a4xx_depth_format)~0;
 }
 
-/* Multi-planar Y'CbCr formats whose planes are all R8 or R8G8: each plane
- * is sampled as its own texture, and the shader converts */
+/* Y'CbCr formats sampled a plane per texture, the shader converting:
+ * multi-planar formats with 8-, 10-, 12- or 16-bit planes, and packed 4:2:2 */
 static bool
 fd4vk_ycbcr_format(VkFormat vk_format)
 {
+   if (fd4vk_format_is_packed_422(vk_format))
+      return true;
    const struct vk_format_ycbcr_info *info = vk_format_get_ycbcr_info(vk_format);
    if (!info || info->n_planes < 2)
       return false;
    for (unsigned p = 0; p < info->n_planes; p++) {
-      if (info->planes[p].format != VK_FORMAT_R8_UNORM &&
-          info->planes[p].format != VK_FORMAT_R8G8_UNORM)
+      switch (info->planes[p].format) {
+      case VK_FORMAT_R8_UNORM:
+      case VK_FORMAT_R8G8_UNORM:
+      case VK_FORMAT_R10X6_UNORM_PACK16:
+      case VK_FORMAT_R10X6G10X6_UNORM_2PACK16:
+      case VK_FORMAT_R12X4_UNORM_PACK16:
+      case VK_FORMAT_R12X4G12X4_UNORM_2PACK16:
+      case VK_FORMAT_R16_UNORM:
+      case VK_FORMAT_R16G16_UNORM:
+         break;
+      default:
          return false;
+      }
    }
    return true;
 }
@@ -164,7 +198,8 @@ fd4vk_image_features(VkFormat vk_format)
              VK_FORMAT_FEATURE_2_MIDPOINT_CHROMA_SAMPLES_BIT |
              VK_FORMAT_FEATURE_2_COSITED_CHROMA_SAMPLES_BIT |
              VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT |
-             VK_FORMAT_FEATURE_2_DISJOINT_BIT;
+             (vk_format_get_plane_count(vk_format) > 1
+                 ? VK_FORMAT_FEATURE_2_DISJOINT_BIT : 0);
 
    if (format == PIPE_FORMAT_NONE)
       return 0;
@@ -331,7 +366,10 @@ fd4vk_GetPhysicalDeviceImageFormatProperties2(
    p->maxMipLevels = util_logbase2(max) + 1;
    p->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
    const uint32_t plane_count = vk_format_get_plane_count(info->format);
-   if (plane_count > 1) {
+   /* textures a combined image sampler with a conversion takes */
+   const uint32_t sampled_planes =
+      fd4vk_format_is_packed_422(info->format) ? 2 : plane_count;
+   if (sampled_planes > 1) {
       /* Y'CbCr: 2D, one level */
       if (info->type != VK_IMAGE_TYPE_2D)
          return VK_ERROR_FORMAT_NOT_SUPPORTED;
@@ -373,7 +411,7 @@ fd4vk_GetPhysicalDeviceImageFormatProperties2(
          break;
       case VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES:
          ((VkSamplerYcbcrConversionImageFormatProperties *)ext)
-            ->combinedImageSamplerDescriptorCount = plane_count;
+            ->combinedImageSamplerDescriptorCount = sampled_planes;
          break;
       default:
          break;
@@ -807,7 +845,7 @@ view_init_plane(struct fd4vk_image_view *view, struct fd4vk_image *image,
             sw[i] = PIPE_SWIZZLE_1;
       }
    }
-   if (tex_format != format) {
+   if (format == PIPE_FORMAT_A4R4G4B4_UNORM) {
       /* VK B4G4R4A4 read through the B4G4R4A4 (pipe order) decoder */
       static const unsigned pre[4] = { PIPE_SWIZZLE_Y, PIPE_SWIZZLE_X,
                                        PIPE_SWIZZLE_W, PIPE_SWIZZLE_Z };
@@ -885,6 +923,40 @@ fd4vk_image_view_init(struct fd4vk_image_view *view, struct fd4vk_image *image,
    const VkImageAspectFlags planes = aspects & (VK_IMAGE_ASPECT_PLANE_0_BIT |
                                                 VK_IMAGE_ASPECT_PLANE_1_BIT |
                                                 VK_IMAGE_ASPECT_PLANE_2_BIT);
+
+   /* Packed 4:2:2: luma from an R8G8 view (Y in R for G8B8G8R8, in G for
+    * B8G8R8G8), chroma from an R8G8B8A8 view of half the width with Cb, Cr
+    * swizzled to R, G as a 2-plane 4:2:2 chroma plane has them; the sampler's
+    * conversion is the 2-plane format's */
+   if (fd4vk_format_is_packed_422(image->vk.format)) {
+      const bool gbgr = image->vk.format == VK_FORMAT_G8B8G8R8_422_UNORM;
+      const VkComponentMapping luma = {
+         gbgr ? VK_COMPONENT_SWIZZLE_R : VK_COMPONENT_SWIZZLE_G,
+         VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ZERO,
+         VK_COMPONENT_SWIZZLE_ONE,
+      };
+      const VkComponentMapping chroma = {
+         gbgr ? VK_COMPONENT_SWIZZLE_G : VK_COMPONENT_SWIZZLE_R,
+         gbgr ? VK_COMPONENT_SWIZZLE_A : VK_COMPONENT_SWIZZLE_B,
+         VK_COMPONENT_SWIZZLE_ZERO, VK_COMPONENT_SWIZZLE_ONE,
+      };
+      struct fd4vk_image_view pv;
+      view_init_plane(view, image, 0, view_type, VK_FORMAT_R8G8_UNORM,
+                      VK_IMAGE_ASPECT_COLOR_BIT, base_level, levels,
+                      base_layer, layers, &luma);
+      view_init_plane(&pv, image, 0, view_type, VK_FORMAT_R8G8B8A8_UNORM,
+                      VK_IMAGE_ASPECT_COLOR_BIT, base_level, levels,
+                      base_layer, layers, &chroma);
+      pv.tex[1] = (pv.tex[1] & ~A4XX_TEX_CONST_1_WIDTH__MASK) |
+                  A4XX_TEX_CONST_1_WIDTH(
+                     DIV_ROUND_UP(u_minify(image->vk.extent.width, base_level), 2));
+      memcpy(view->plane[0].tex, pv.tex, sizeof(pv.tex));
+      view->plane[0].tex4 = pv.tex4;
+      view->plane[0].offset = pv.offset;
+      view->plane[0].bo = pv.bo;
+      view->plane_count = 2;
+      return;
+   }
 
    /* One plane (single-plane formats, or views of one plane) */
    if (image->plane_count == 1 || util_bitcount(planes) <= 1) {
@@ -1072,6 +1144,20 @@ fd4vk_CreateSampler(VkDevice _device, const VkSamplerCreateInfo *ci,
       sampler->samp[1] |= A4XX_TEX_SAMP_1_COMPARE_FUNC(ci->compareOp);
 
    sampler->needs_border = needs_border;
+
+   /* Packed 4:2:2 is sampled as the 2-plane 4:2:2 format (see the views) */
+   sampler->ycbcr = NULL;
+   if (sampler->vk.ycbcr_conversion) {
+      sampler->ycbcr_state = sampler->vk.ycbcr_conversion->state;
+      if (fd4vk_format_is_packed_422(sampler->ycbcr_state.format)) {
+         /* as vk_create_ycbcr_conversion() decides for a subsampled format */
+         sampler->ycbcr_state.format = VK_FORMAT_G8_B8R8_2PLANE_422_UNORM;
+         sampler->ycbcr_state.chroma_reconstruction =
+            sampler->ycbcr_state.chroma_offsets[0] == VK_CHROMA_LOCATION_COSITED_EVEN ||
+            sampler->ycbcr_state.chroma_offsets[1] == VK_CHROMA_LOCATION_COSITED_EVEN;
+      }
+      sampler->ycbcr = &sampler->ycbcr_state;
+   }
 
    /* The border entry, as fd_setup_border_colors(): fp16 and fp32 for float
     * formats, int16 and int32 for integer formats */
