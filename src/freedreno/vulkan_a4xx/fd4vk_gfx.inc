@@ -1317,7 +1317,7 @@ emit_draw_state(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
          control |= A4XX_RB_MRT_CONTROL_READ_DEST_ENABLE;
          mrt_blend |= 1 << i;
       }
-      if (is_int) {
+      if (is_int && !logic) {
          control &= A4XX_RB_MRT_CONTROL_COMPONENT_ENABLE__MASK;
          control |= A4XX_RB_MRT_CONTROL_ROP_CODE(ROP_COPY);
       }
