@@ -1828,7 +1828,7 @@ layout_gmem(struct fd4vk_cmd_buffer *cmd, struct fd4vk_gmem *gmem,
 {
    const struct fd_dev_info *info = fd_dev_info_raw(&cmd->device->pdev->dev_id);
    struct fd4vk_gfx_state *g = &cmd->gfx_state;
-   const uint32_t gmem_align = 0x1000;
+   const uint32_t gmem_align = 0x4000;
    uint32_t total = 0;
 
    uint32_t bin_w = align(DIV_ROUND_UP(gmem->width, nbins_x), info->tile_align_w);
