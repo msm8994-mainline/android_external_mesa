@@ -177,6 +177,7 @@ struct fd4vk_image_view {
    uint32_t tex[4]; /* TEX_CONST_0..3 */
    uint32_t tex4;   /* or-ed into the address dword */
    uint16_t swizzle_key;
+   bool astc_srgb;
    struct fd4vk_storage_state storage;
    struct fd_bo *bo; /* of the view's plane */
 

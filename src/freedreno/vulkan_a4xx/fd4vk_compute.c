@@ -1477,16 +1477,34 @@ gather_textures(const struct fd4vk_desc_state *ds, struct fd4vk_pipeline *pipeli
    }
 }
 
-/* The variant for the bound textures: only texture gather depends on them */
+/* The bound textures that are ASTC sRGB views: the texture unit returns
+ * alpha 1 for those, so the shader samples alpha again from a copy of the
+ * descriptor without the sRGB bit */
+static uint16_t
+astc_srgb_mask(const struct fd4vk_pipeline *pipeline,
+               const struct fd4vk_bound *bound)
+{
+   uint16_t mask = 0;
+   for (uint32_t i = 0; i < MIN2(pipeline->tex_count, 16); i++) {
+      const struct fd4vk_descriptor *d = &bound->tex[i];
+      if (d->iview && d->iview->astc_srgb && !d->plane)
+         mask |= 1 << i;
+   }
+   return mask;
+}
+
+/* The variant for the bound textures: texture gather and ASTC sRGB depend
+ * on them */
 static struct ir3_shader_variant *
 pipeline_variant(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline,
                  const struct fd4vk_bound *bound)
 {
-   if (!pipeline->uses_tg4)
+   uint16_t astc = astc_srgb_mask(pipeline, bound);
+   if (!pipeline->uses_tg4 && !astc)
       return pipeline->v;
 
-   struct ir3_shader_key key = { .has_per_samp = true };
-   for (uint32_t i = 0; i < MIN2(pipeline->tex_count, 16); i++) {
+   struct ir3_shader_key key = { .has_per_samp = true, .fastc_srgb = astc };
+   for (uint32_t i = 0; pipeline->uses_tg4 && i < MIN2(pipeline->tex_count, 16); i++) {
       const struct fd4vk_descriptor *d = &bound->tex[i];
       key.fsampler_swizzles[i] = d->iview   ? d->iview->swizzle_key
                                  : d->bview ? d->bview->swizzle_key
@@ -1602,7 +1620,14 @@ emit_textures(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
       }
    }
 
-   uint32_t total = num_tex + v->tg4.count;
+   /* ASTC sRGB alpha and gather copies of descriptors go after the
+    * textures the shader samples, as the compiler numbered them */
+   uint32_t total = num_tex;
+   if (v->astc_srgb.count)
+      total = MAX2(total, v->astc_srgb.base + v->astc_srgb.count);
+   if (v->tg4.count)
+      total = MAX2(total, v->tg4.base + v->tg4.count);
+   total = MIN2(total, 16);
    if (total) {
       OUT_PKT3(ring, CP_LOAD_STATE4, 2 + 8 * total);
       OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(0) |
@@ -1611,11 +1636,22 @@ emit_textures(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
                         CP_LOAD_STATE4_0_NUM_UNIT(total));
       OUT_RING(ring, CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS) |
                         CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
-      for (uint32_t i = 0; i < num_tex; i++)
-         emit_tex_entry(ring, &bound->tex[i], 0, false);
-      for (uint32_t i = 0; i < v->tg4.count; i++) {
-         const struct fd4vk_descriptor *d = &bound->tex[v->tg4.orig_idx[i]];
-         emit_tex_entry(ring, d, tg4_tex0(d), true);
+      for (uint32_t i = 0; i < total; i++) {
+         static const struct fd4vk_descriptor none;
+         if (v->tg4.count && i >= v->tg4.base &&
+             i < v->tg4.base + v->tg4.count) {
+            const struct fd4vk_descriptor *d =
+               &bound->tex[v->tg4.orig_idx[i - v->tg4.base]];
+            emit_tex_entry(ring, d, tg4_tex0(d), true);
+         } else if (v->astc_srgb.count && i >= v->astc_srgb.base &&
+                    i < v->astc_srgb.base + v->astc_srgb.count) {
+            const struct fd4vk_descriptor *d =
+               &bound->tex[v->astc_srgb.orig_idx[i - v->astc_srgb.base]];
+            uint32_t tex0 = d->iview ? d->iview->tex[0] : 0;
+            emit_tex_entry(ring, d, tex0 & ~A4XX_TEX_CONST_0_SRGB, true);
+         } else {
+            emit_tex_entry(ring, i < num_tex ? &bound->tex[i] : &none, 0, false);
+         }
       }
    }
 
@@ -1755,7 +1791,7 @@ emit_dispatch_full(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline
    struct fd_ringbuffer *ring = fd4vk_cs_reserve(
       cmd, 640 + 4 * v->imm_state.count + 6 * ssbo_count +
               4 * pipeline->ubo_count + 24 * IR3_MAX_UBO_PUSH_RANGES + 700 +
-              2 * FD4VK_MAX_TEX + 8 * (pipeline->tex_count + v->tg4.count) +
+              2 * FD4VK_MAX_TEX + 8 * 16 +
               32 * pipeline->img_count);
    if (!ring)
       return;
@@ -1774,7 +1810,10 @@ emit_dispatch_full(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline
    OUT_RING(ring, A4XX_TPL1_TP_FS_TEX_COUNT_FS(16) |
                      A4XX_TPL1_TP_FS_TEX_COUNT_CS(
                         pipeline->img_count ? 0x80
-                                            : pipeline->tex_count + v->tg4.count));
+                                            : MAX2(pipeline->tex_count,
+                                                   MAX2(v->tg4.base + v->tg4.count,
+                                                        v->astc_srgb.base +
+                                                           v->astc_srgb.count))));
 
    emit_ssbos(ring, SB4_CS_SSBO, ssbo_count, ssbos);
    emit_images(ring, SB4_CS_TEX, SB4_CS_SSBO, v, pipeline, bound);

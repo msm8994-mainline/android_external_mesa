@@ -893,6 +893,9 @@ view_init_plane(struct fd4vk_image_view *view, struct fd4vk_image *image,
    }
 
    view->swizzle_key = sampler_swizzle_key(format, view->tex[0]);
+   view->astc_srgb = (view->tex[0] & A4XX_TEX_CONST_0_SRGB) &&
+                     util_format_description(format)->layout ==
+                        UTIL_FORMAT_LAYOUT_ASTC;
 
    /* Storage image state, as translate_image() */
    view->storage.cpp = l->cpp;

@@ -1421,13 +1421,19 @@ gfx_variants(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline,
 {
    *vp = pipeline->vs;
    *fp = pipeline->fs;
-   if (!pipeline->uses_tg4)
+   if (!pipeline->uses_tg4 && !pipeline->tex_count)
       return true;
 
    struct fd4vk_bound bound;
    gather_textures(&cmd->gfx, pipeline, &bound);
-   struct ir3_shader_key key = { .has_per_samp = true };
-   for (uint32_t i = 0; i < MIN2(pipeline->tex_count, 16); i++) {
+   uint16_t astc = astc_srgb_mask(pipeline, &bound);
+   if (!pipeline->uses_tg4 && !astc)
+      return true;
+
+   struct ir3_shader_key key = {
+      .has_per_samp = true, .vastc_srgb = astc, .fastc_srgb = astc,
+   };
+   for (uint32_t i = 0; pipeline->uses_tg4 && i < MIN2(pipeline->tex_count, 16); i++) {
       const struct fd4vk_descriptor *d = &bound.tex[i];
       uint16_t swz = d->iview ? d->iview->swizzle_key
                      : d->bview ? d->bview->swizzle_key : 0x688;
@@ -1454,7 +1460,7 @@ draw_begin(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline **pipeline,
    return fd4vk_cs_reserve(cmd, 2400 + 48 * IR3_MAX_UBO_PUSH_RANGES + 1400 +
                                    4 * ((*vp)->imm_state.count +
                                             (*fp)->imm_state.count) +
-                                   16 * (*pipeline)->tex_count +
+                                   16 * 16 +
                                    32 * (*pipeline)->img_count +
                                    extra);
 }
@@ -2192,6 +2198,7 @@ emit_gmem_restore(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
    const struct fdl_layout *l = &iv->image->layout;
    uint32_t lvl = iv->vk.base_mip_level;
    struct fd4vk_image_view tex = *iv;
+   tex.astc_srgb = false;
    tex.tex[0] = A4XX_TEX_CONST_0_FMT(fd4_pipe2tex(tex_format)) |
                 A4XX_TEX_CONST_0_TYPE(A4XX_TEX_2D) |
                 fd4_tex_swiz(tex_format, PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y,
@@ -2804,10 +2811,19 @@ blit_layer(struct fd4vk_cmd_buffer *cmd, struct fd4vk_image *src,
       fd4vk_pipeline_from_handle(src3d ? cmd->device->blit3d_pipeline
                                        : cmd->device->blit_pipeline[kind]);
    struct fd_ringbuffer *ring = fd4vk_cs_reserve(cmd, 2400);
+   const struct ir3_shader_variant *bfp = pipeline->fs;
+   if (sview.astc_srgb) {
+      const struct ir3_shader_key key = { .has_per_samp = true, .fastc_srgb = 1 };
+      bfp = gfx_variant(cmd->device, pipeline->fs_shader, &key);
+      if (!bfp) {
+         vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         ring = NULL;
+      }
+   }
    if (ring) {
       uint32_t fb_w = dx1, fb_h = dy1;
       struct fd4vk_mrt mrt = { .format = dfmt, .decode_srgb = true };
-      emit_program(ring, pipeline->vs, pipeline->fs, 1, &mrt, false, cmd->gfx_state.msaa, false);
+      emit_program(ring, pipeline->vs, bfp, 1, &mrt, false, cmd->gfx_state.msaa, false);
       emit_internal_state(ring, fb_w, fb_h, 0xf, 0xf);
 
       bool linear = filter == VK_FILTER_LINEAR && !kind;
