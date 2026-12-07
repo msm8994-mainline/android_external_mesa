@@ -10,6 +10,7 @@
 
 #include "fd4vk_private.h"
 #include "vk_drm_syncobj.h"
+#include "util/libsync.h"
 
 #include "util/half_float.h"
 #include "util/u_math.h"
@@ -28,7 +29,7 @@ fd4vk_cs_new_chunk(struct fd4vk_cmd_buffer *cmd)
    if (!chunk)
       return VK_ERROR_OUT_OF_HOST_MEMORY;
 
-   chunk->ring = fd_ringbuffer_new_object(cmd->device->queue.pipe,
+   chunk->ring = fd_ringbuffer_new_object(cmd->device->pipe,
                                           FD4VK_CS_CHUNK);
    if (!chunk->ring) {
       vk_free(&cmd->vk.pool->alloc, chunk);
@@ -359,17 +360,37 @@ fd4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
    struct fd4vk_queue *queue = container_of(vk_queue, struct fd4vk_queue, vk);
    struct fd4vk_device *device =
       container_of(vk_queue->base.device, struct fd4vk_device, vk);
-   VkResult result;
+   VkResult result = VK_SUCCESS;
 
-   /* Waits are resolved on the CPU for now */
-   result = vk_sync_wait_many(&device->vk, submit->wait_count, submit->waits,
-                              VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
-   if (result != VK_SUCCESS)
-      return result;
+   /* Binary waits become one sync file the kernel waits for before the
+    * submit runs (or that work-less submits signal with); timeline waits,
+    * and payloads with nothing to export, are resolved on the CPU */
+   int in_fence_fd = -1;
+   for (uint32_t i = 0; i < submit->wait_count; i++) {
+      struct vk_sync *sync = submit->waits[i].sync;
+      int fd = -1;
+      if (!(sync->flags & VK_SYNC_IS_TIMELINE) &&
+          vk_sync_export_sync_file(&device->vk, sync, &fd) == VK_SUCCESS) {
+         if (fd < 0)
+            continue;
+         int ret = sync_accumulate("fd4vk", &in_fence_fd, fd);
+         close(fd);
+         if (!ret)
+            continue;
+      }
+      result = vk_sync_wait(&device->vk, sync, submit->waits[i].wait_value,
+                            VK_SYNC_WAIT_COMPLETE, UINT64_MAX);
+      if (result != VK_SUCCESS) {
+         if (in_fence_fd >= 0)
+            close(in_fence_fd);
+         return result;
+      }
+   }
 
    int fence_fd = -1;
 
    if (submit->command_buffer_count) {
+      simple_mtx_lock(&device->submit_lock);
       struct fd_submit *fsub = fd_submit_new(queue->pipe);
       struct fd_ringbuffer *primary = fd_submit_new_ringbuffer(
          fsub, 0x1000, FD_RINGBUFFER_PRIMARY | FD_RINGBUFFER_GROWABLE);
@@ -386,9 +407,14 @@ fd4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
       OUT_PKT3(primary, CP_WAIT_FOR_IDLE, 1);
       OUT_RING(primary, 0);
 
-      struct fd_fence *fence = fd_submit_flush(fsub, -1, true);
+      struct fd_fence *fence = fd_submit_flush(fsub, in_fence_fd, true);
       fd_ringbuffer_del(primary);
       fd_submit_del(fsub);
+      simple_mtx_unlock(&device->submit_lock);
+      if (in_fence_fd >= 0) {
+         close(in_fence_fd);
+         in_fence_fd = -1;
+      }
       if (!fence)
          return vk_queue_set_lost(&queue->vk, "submit failed");
 
@@ -403,6 +429,17 @@ fd4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
 
    if (queue->last_fence_fd >= 0)
       fence_fd = dup(queue->last_fence_fd);
+   /* Work-less: done when the waits and the earlier work are */
+   if (in_fence_fd >= 0) {
+      if (fence_fd < 0 || sync_accumulate("fd4vk", &fence_fd, in_fence_fd)) {
+         if (fence_fd >= 0)
+            close(fence_fd);
+         fence_fd = in_fence_fd;
+      } else {
+         close(in_fence_fd);
+      }
+      in_fence_fd = -1;
+   }
 
    for (uint32_t i = 0; i < submit->signal_count; i++) {
       struct vk_sync *sync = submit->signals[i].sync;

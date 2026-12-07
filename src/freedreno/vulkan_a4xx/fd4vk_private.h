@@ -68,9 +68,12 @@ struct fd4vk_physical_device {
    const struct vk_sync_type *sync_types[2];
 };
 
+/* Queues of the one family: Android's UI renderer requires two */
+#define FD4VK_QUEUE_COUNT 2
+
 struct fd4vk_queue {
    struct vk_queue vk;
-   struct fd_pipe *pipe;
+   struct fd_pipe *pipe; /* the device's */
    /* Fence of the last submit with work, or -1; submits are in order, so
     * work-less submits signal with it */
    int last_fence_fd;
@@ -80,7 +83,12 @@ struct fd4vk_device {
    struct vk_device vk;
    struct fd4vk_physical_device *pdev;
    struct fd_device *dev;
-   struct fd4vk_queue queue;
+   /* One kernel submit queue for all queues, submits serialized by
+    * submit_lock */
+   struct fd_pipe *pipe;
+   simple_mtx_t submit_lock;
+   struct fd4vk_queue queues[FD4VK_QUEUE_COUNT];
+   uint32_t queue_count;
 
    /* Internal compute pipelines for transfer commands, made on first use */
    simple_mtx_t meta_lock;

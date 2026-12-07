@@ -477,7 +477,7 @@ fd4vk_physical_device_destroy(struct vk_physical_device *vk_pdev)
 static const VkQueueFamilyProperties fd4vk_queue_family = {
    .queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
                  VK_QUEUE_TRANSFER_BIT,
-   .queueCount = 1,
+   .queueCount = FD4VK_QUEUE_COUNT,
    .timestampValidBits = 0,
    .minImageTransferGranularity = { 1, 1, 1 },
 };
@@ -561,6 +561,7 @@ fd4vk_CreateDevice(VkPhysicalDevice physicalDevice,
    vk_device_set_drm_fd(&device->vk, pdev->fd);
    device->vk.command_buffer_ops = &fd4vk_cmd_buffer_ops;
    simple_mtx_init(&device->meta_lock, mtx_plain);
+   simple_mtx_init(&device->submit_lock, mtx_plain);
    device->pvt_bo = fd_bo_new(device->dev, 0x4000, 0, "vk pvt mem");
    device->vsc_bo = fd_bo_new(device->dev, 0x10000, 0, "vk vsc");
    if (!device->pvt_bo || !device->vsc_bo) {
@@ -568,35 +569,42 @@ fd4vk_CreateDevice(VkPhysicalDevice physicalDevice,
       goto fail_device;
    }
 
-   /* One queue family with one queue */
-   const VkDeviceQueueCreateInfo *qci = NULL;
-   for (uint32_t i = 0; i < pCreateInfo->queueCreateInfoCount; i++)
-      qci = &pCreateInfo->pQueueCreateInfos[i];
+   device->pipe = fd_pipe_new(device->dev, FD_PIPE_3D);
+   if (!device->pipe) {
+      result = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+      goto fail_device;
+   }
 
-   if (qci) {
-      result = vk_queue_init(&device->queue.vk, &device->vk, qci, 0);
-      if (result != VK_SUCCESS)
-         goto fail_device;
-
-      device->queue.last_fence_fd = -1;
-      device->queue.pipe = fd_pipe_new(device->dev, FD_PIPE_3D);
-      if (!device->queue.pipe) {
-         vk_queue_finish(&device->queue.vk);
-         result = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
-         goto fail_device;
+   /* One queue family */
+   for (uint32_t i = 0; i < pCreateInfo->queueCreateInfoCount; i++) {
+      const VkDeviceQueueCreateInfo *qci = &pCreateInfo->pQueueCreateInfos[i];
+      for (uint32_t q = 0; q < qci->queueCount &&
+                           device->queue_count < FD4VK_QUEUE_COUNT; q++) {
+         struct fd4vk_queue *queue = &device->queues[device->queue_count];
+         result = vk_queue_init(&queue->vk, &device->vk, qci, q);
+         if (result != VK_SUCCESS)
+            goto fail_queues;
+         queue->last_fence_fd = -1;
+         queue->pipe = device->pipe;
+         queue->vk.driver_submit = fd4vk_queue_submit;
+         device->queue_count++;
       }
-      device->queue.vk.driver_submit = fd4vk_queue_submit;
    }
 
    *pDevice = fd4vk_device_to_handle(device);
    return VK_SUCCESS;
 
+fail_queues:
+   for (uint32_t q = 0; q < device->queue_count; q++)
+      vk_queue_finish(&device->queues[q].vk);
+   fd_pipe_del(device->pipe);
 fail_device:
    if (device->pvt_bo)
       fd_bo_del(device->pvt_bo);
    if (device->vsc_bo)
       fd_bo_del(device->vsc_bo);
    simple_mtx_destroy(&device->meta_lock);
+   simple_mtx_destroy(&device->submit_lock);
    vk_device_finish(&device->vk);
    vk_free(&device->vk.alloc, device);
    return result;
@@ -610,17 +618,18 @@ fd4vk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    if (!device)
       return;
 
-   if (device->queue.pipe) {
-      vk_queue_finish(&device->queue.vk);
-      fd_pipe_del(device->queue.pipe);
-      if (device->queue.last_fence_fd >= 0)
-         close(device->queue.last_fence_fd);
+   for (uint32_t q = 0; q < device->queue_count; q++) {
+      vk_queue_finish(&device->queues[q].vk);
+      if (device->queues[q].last_fence_fd >= 0)
+         close(device->queues[q].last_fence_fd);
    }
    fd4vk_gfx_meta_finish(device);
    fd4vk_meta_finish(device);
    fd_bo_del(device->pvt_bo);
    fd_bo_del(device->vsc_bo);
+   fd_pipe_del(device->pipe);
    simple_mtx_destroy(&device->meta_lock);
+   simple_mtx_destroy(&device->submit_lock);
    vk_device_finish(&device->vk);
    vk_free(&device->vk.alloc, device);
 }
