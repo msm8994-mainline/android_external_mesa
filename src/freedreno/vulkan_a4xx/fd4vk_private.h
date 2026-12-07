@@ -161,7 +161,7 @@ struct fd4vk_sampler {
    struct vk_sampler vk;
    uint32_t samp[2];
    bool needs_border;
-   uint8_t border[FD4VK_BORDER_SIZE];
+   uint8_t border[FD4VK_BORDER_SIZE] __attribute__((aligned(16)));
 };
 
 /* One chunk of a command buffer's command stream */
