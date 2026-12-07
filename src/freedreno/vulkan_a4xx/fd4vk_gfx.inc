@@ -1252,7 +1252,8 @@ emit_draw_state(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
       maxx = minx + g->area.extent.width;
       maxy = miny + g->area.extent.height;
    }
-   if (maxx <= minx || maxy <= miny) {
+   /* Rasterizer discard: the vertex shader runs, nothing is rasterized */
+   if (maxx <= minx || maxy <= miny || dyn->rs.rasterizer_discard_enable) {
       minx = miny = 1;
       maxx = maxy = 1; /* BR is inclusive: empty */
    }
