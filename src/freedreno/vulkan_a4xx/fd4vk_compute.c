@@ -1692,6 +1692,21 @@ emit_images(struct fd_ringbuffer *ring, enum a4xx_state_block texsb,
          OUT_RING(ring, 0);
          OUT_RING(ring, 0);
          OUT_RING(ring, 0);
+
+         /* The texture unit loads through the sampler of the slot as
+          * well (in pairs, as fd4_image.c): default state, not whatever an
+          * earlier draw or another process left there */
+         OUT_PKT3(ring, CP_LOAD_STATE4, 2 + 4);
+         OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(m->image_to_tex[i] + m->tex_base) |
+                           CP_LOAD_STATE4_0_STATE_SRC(SS4_DIRECT) |
+                           CP_LOAD_STATE4_0_STATE_BLOCK(texsb) |
+                           CP_LOAD_STATE4_0_NUM_UNIT(2));
+         OUT_RING(ring, CP_LOAD_STATE4_1_STATE_TYPE(ST4_SHADER) |
+                           CP_LOAD_STATE4_1_EXT_SRC_ADDR(0));
+         OUT_RING(ring, 0);
+         OUT_RING(ring, 0);
+         OUT_RING(ring, 0);
+         OUT_RING(ring, 0);
       }
 
       uint32_t slot = v->num_ssbos + i;
@@ -1743,7 +1758,7 @@ emit_dispatch_full(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline
       cmd, 640 + 4 * v->imm_state.count + 6 * ssbo_count +
               4 * pipeline->ubo_count + 24 * IR3_MAX_UBO_PUSH_RANGES + 700 +
               2 * FD4VK_MAX_TEX + 8 * (pipeline->tex_count + v->tg4.count) +
-              24 * pipeline->img_count);
+              32 * pipeline->img_count);
    if (!ring)
       return;
 

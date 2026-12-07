@@ -1454,8 +1454,8 @@ draw_begin(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline **pipeline,
    return fd4vk_cs_reserve(cmd, 2400 + 48 * IR3_MAX_UBO_PUSH_RANGES + 1400 +
                                    4 * ((*vp)->imm_state.count +
                                             (*fp)->imm_state.count) +
-                                   16 * ((*pipeline)->tex_count +
-                                         (*pipeline)->img_count) +
+                                   16 * (*pipeline)->tex_count +
+                                   32 * (*pipeline)->img_count +
                                    extra);
 }
 
