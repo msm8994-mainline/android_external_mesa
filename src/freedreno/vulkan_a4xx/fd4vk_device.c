@@ -14,6 +14,11 @@
 
 #include "fd4vk_private.h"
 
+#include "vk_android.h"
+
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
+#include <vndk/hardware_buffer.h>
+#endif
 #include "vk_drm_syncobj.h"
 #include "ir3/ir3_compiler.h"
 #include "util/os_misc.h"
@@ -160,8 +165,11 @@ fd4vk_get_device_extensions(struct vk_device_extension_table *ext)
       /* Promoted to 1.3 */
       .KHR_copy_commands2 = true,
       .KHR_dynamic_rendering = true,
+      .KHR_format_feature_flags2 = true,
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
       .ANDROID_native_buffer = true,
+      .ANDROID_external_memory_android_hardware_buffer = true,
+      .EXT_queue_family_foreign = true,
 #endif
    };
 }
@@ -635,6 +643,22 @@ fd4vk_AllocateMemory(VkDevice _device,
 
    const VkImportMemoryFdInfoKHR *import =
       vk_find_struct_const(pAllocateInfo->pNext, IMPORT_MEMORY_FD_INFO_KHR);
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
+   if (mem->vk.ahardware_buffer) {
+      /* Imported, or allocated for export by the runtime: the buffer keeps
+       * its fd */
+      const native_handle_t *handle =
+         AHardwareBuffer_getNativeHandle(mem->vk.ahardware_buffer);
+      if (handle && handle->numFds > 0) {
+         mem->bo = fd_bo_from_dmabuf(device->dev, handle->data[0]);
+         mem->vk.size = lseek(handle->data[0], 0, SEEK_END);
+      }
+      if (!mem->bo) {
+         vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
+         return vk_error(device, VK_ERROR_INVALID_EXTERNAL_HANDLE);
+      }
+   } else
+#endif
    if (import && import->handleType) {
       mem->bo = fd_bo_from_dmabuf(device->dev, import->fd);
       if (mem->bo) {
@@ -689,6 +713,13 @@ fd4vk_GetPhysicalDeviceExternalBufferProperties(
    const VkPhysicalDeviceExternalBufferInfo *pInfo,
    VkExternalBufferProperties *pProps)
 {
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
+   if (pInfo->handleType ==
+       VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID) {
+      vk_android_get_ahb_buffer_properties(physicalDevice, pInfo, pProps);
+      return;
+   }
+#endif
    fd4vk_external_memory_props(pInfo->handleType,
                                &pProps->externalMemoryProperties);
 }

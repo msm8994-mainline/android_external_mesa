@@ -316,6 +316,19 @@ fd4vk_GetPhysicalDeviceImageFormatProperties2(
 
    const VkPhysicalDeviceExternalImageFormatInfo *ext_info =
       vk_find_struct_const(info->pNext, PHYSICAL_DEVICE_EXTERNAL_IMAGE_FORMAT_INFO);
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
+   if (ext_info && ext_info->handleType ==
+                      VK_EXTERNAL_MEMORY_HANDLE_TYPE_ANDROID_HARDWARE_BUFFER_BIT_ANDROID) {
+      /* gralloc buffers: linear, one level, one sample */
+      VkResult result = vk_android_get_ahb_image_properties(
+         physicalDevice, info, pImageFormatProperties);
+      if (result != VK_SUCCESS)
+         return result;
+      p->maxMipLevels = 1;
+      p->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+      ext_info = NULL;
+   }
+#endif
    vk_foreach_struct(ext, pImageFormatProperties->pNext) {
       switch (ext->sType) {
       case VK_STRUCTURE_TYPE_EXTERNAL_IMAGE_FORMAT_PROPERTIES:
@@ -402,6 +415,28 @@ fd4vk_image_layout(struct fd4vk_image *image)
    l->size = size;
 }
 
+/* A gralloc buffer's layout: linear, at its pitch */
+static VkResult
+fd4vk_image_set_gralloc_layout(struct fd4vk_image *image,
+                               const VkImageDrmFormatModifierExplicitCreateInfoEXT *eci)
+{
+   if (eci->drmFormatModifier != DRM_FORMAT_MOD_LINEAR ||
+       eci->drmFormatModifierPlaneCount != 1)
+      return VK_ERROR_INVALID_EXTERNAL_HANDLE;
+
+   const VkSubresourceLayout *plane = &eci->pPlaneLayouts[0];
+   image->layout.pitch0 = plane->rowPitch;
+   /* 32-byte aligned, as the RB pitch fields need */
+   image->layout.pitchalign = 5;
+   image->layout.slices[0].offset = plane->offset;
+   image->layout.slices[0].size0 =
+      plane->rowPitch * util_format_get_nblocksy(image->layout.format,
+                                                 image->vk.extent.height);
+   image->layout.size = plane->offset + image->layout.slices[0].size0;
+   image->layout.layer_size = align64(image->layout.size, 4096);
+   return VK_SUCCESS;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL
 fd4vk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
                   const VkAllocationCallbacks *pAllocator, VkImage *pImage)
@@ -420,22 +455,11 @@ fd4vk_CreateImage(VkDevice _device, const VkImageCreateInfo *pCreateInfo,
       VkImageDrmFormatModifierExplicitCreateInfoEXT eci;
       VkSubresourceLayout planes[1];
       VkResult result = vk_android_get_anb_layout(pCreateInfo, &eci, planes, 1);
-      if (result == VK_SUCCESS &&
-          eci.drmFormatModifier != DRM_FORMAT_MOD_LINEAR)
-         result = VK_ERROR_FORMAT_NOT_SUPPORTED;
-      if (result == VK_SUCCESS) {
-         image->layout.pitch0 = planes[0].rowPitch;
-         /* 32-byte aligned, as the RB pitch fields need */
-         image->layout.pitchalign = 5;
-         image->layout.slices[0].offset = planes[0].offset;
-         image->layout.slices[0].size0 =
-            planes[0].rowPitch * util_format_get_nblocksy(image->layout.format,
-                                                          image->vk.extent.height);
-         image->layout.size = planes[0].offset + image->layout.slices[0].size0;
-         image->layout.layer_size = align64(image->layout.size, 4096);
+      if (result == VK_SUCCESS)
+         result = fd4vk_image_set_gralloc_layout(image, &eci);
+      if (result == VK_SUCCESS)
          result = vk_android_import_anb(&device->vk, pCreateInfo, pAllocator,
                                         &image->vk);
-      }
       if (result != VK_SUCCESS) {
          vk_image_destroy(&device->vk, pAllocator, &image->vk);
          return vk_error(device, result);
@@ -474,8 +498,10 @@ fd4vk_GetImageMemoryRequirements2(VkDevice _device,
       switch (ext->sType) {
       case VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS: {
          VkMemoryDedicatedRequirements *req = (void *)ext;
-         req->prefersDedicatedAllocation = false;
-         req->requiresDedicatedAllocation = false;
+         bool gralloc = vk_image_is_android_native_buffer(&image->vk) ||
+                        vk_image_is_android_hardware_buffer(&image->vk);
+         req->prefersDedicatedAllocation = gralloc;
+         req->requiresDedicatedAllocation = gralloc;
          break;
       }
       default:
@@ -499,6 +525,26 @@ fd4vk_BindImageMemory2(VkDevice _device, uint32_t count,
    for (uint32_t i = 0; i < count; i++) {
       VK_FROM_HANDLE(fd4vk_image, image, pBindInfos[i].image);
       VK_FROM_HANDLE(fd4vk_device_memory, mem, pBindInfos[i].memory);
+
+#if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
+      /* AHB images get their layout from the buffer they are bound to */
+      if (vk_image_is_android_hardware_buffer(&image->vk)) {
+         VkImageDrmFormatModifierExplicitCreateInfoEXT eci;
+         VkSubresourceLayout planes[1];
+         VkResult result = mem->vk.ahardware_buffer
+            ? vk_android_get_ahb_layout(mem->vk.ahardware_buffer, &eci, planes, 1)
+            : VK_ERROR_INVALID_EXTERNAL_HANDLE;
+         if (result == VK_SUCCESS)
+            result = fd4vk_image_set_gralloc_layout(image, &eci);
+         if (result != VK_SUCCESS) {
+            const VkBindMemoryStatus *status =
+               vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS);
+            if (status && status->pResult)
+               *status->pResult = result;
+            return vk_error(image, result);
+         }
+      }
+#endif
 
       image->mem = mem;
       image->offset = pBindInfos[i].memoryOffset;
