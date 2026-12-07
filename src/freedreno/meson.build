@@ -50,6 +50,8 @@ if with_tools.contains('drm-shim')
 endif
 
 if with_freedreno_vk
-  subdir('vulkan')
+  if not get_option('freedreno-vk-a4xx')
+    subdir('vulkan')
+  endif
   subdir('vulkan_a4xx')
 endif

@@ -228,6 +228,14 @@ option(
 )
 
 option(
+  'freedreno-vk-a4xx',
+  type : 'boolean',
+  value : false,
+  description : 'Build the Adreno 4xx Vulkan driver (fd4vk) as ' +
+                'libvulkan_freedreno instead of turnip',
+)
+
+option(
   'amdgpu-virtio',
   type : 'boolean',
   value : false,
