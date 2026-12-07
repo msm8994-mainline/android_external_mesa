@@ -320,6 +320,9 @@ fd4vk_get_properties(struct fd4vk_physical_device *pdev,
       .optimalBufferCopyOffsetAlignment = 64,
       .optimalBufferCopyRowPitchAlignment = 64,
       .nonCoherentAtomSize = 64,
+      /* GPU cycles at the highest clock, as the A4xx GL driver counts */
+      .timestampComputeAndGraphics = true,
+      .timestampPeriod = pdev->max_freq ? 1e9f / pdev->max_freq : 1.0f,
 
       /* Vulkan 1.1: subgroups are one invocation wide */
       .subgroupSize = 1,
@@ -419,6 +422,8 @@ fd4vk_physical_device_try_create(struct vk_instance *vk_instance,
    pdev->fd = fd_device_fd(dev);
    pdev->dev_id = *id;
    fd_pipe_get_param(pipe, FD_GMEM_SIZE, &pdev->gmem_size);
+   if (fd_pipe_get_param(pipe, FD_MAX_FREQ, &pdev->max_freq))
+      pdev->max_freq = 0;
    fd_pipe_del(pipe);
 
    uint64_t total = 0;
@@ -481,7 +486,7 @@ static const VkQueueFamilyProperties fd4vk_queue_family = {
    .queueFlags = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT |
                  VK_QUEUE_TRANSFER_BIT,
    .queueCount = FD4VK_QUEUE_COUNT,
-   .timestampValidBits = 0,
+   .timestampValidBits = 64,
    .minImageTransferGranularity = { 1, 1, 1 },
 };
 

@@ -61,6 +61,7 @@ struct fd4vk_physical_device {
    struct fd_device *dev;
    struct fd_dev_id dev_id;
    uint64_t gmem_size;
+   uint64_t max_freq; /* Hz, the GPU clock timestamps count */
    uint64_t heap_size;
 
    struct ir3_compiler *compiler;

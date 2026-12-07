@@ -295,8 +295,24 @@ fd4vk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
    VK_FROM_HANDLE(fd4vk_query_pool, pool, _pool);
-   const uint32_t vals[4] = { 0, 0, 1, 0 };
-   emit_write_after_idle(cmd, pool->bo, QUERY_RESULT(query), vals, 4);
+   struct fd_ringbuffer *ring = fd4vk_cs_reserve(cmd, 12);
+   if (!ring)
+      return;
+
+   /* The GPU cycle counter the kernel selects for CP perfcounter 0
+    * (CP_ALWAYS_COUNT), as the A4xx GL driver's timestamp queries; read
+    * once the work before it is done */
+   OUT_PKT3(ring, CP_EVENT_WRITE, 1);
+   OUT_RING(ring, CACHE_FLUSH);
+   OUT_PKT3(ring, CP_WAIT_FOR_IDLE, 1);
+   OUT_RING(ring, 0);
+   OUT_PKT3(ring, CP_REG_TO_MEM, 2);
+   OUT_RING(ring, CP_REG_TO_MEM_0_REG(REG_A4XX_RBBM_PERFCTR_CP_0_LO) |
+                     CP_REG_TO_MEM_0_64B | CP_REG_TO_MEM_0_CNT(2));
+   OUT_RELOC(ring, pool->bo, QUERY_RESULT(query), 0, 0);
+
+   const uint32_t avail[2] = { 1, 0 };
+   emit_write_after_idle(cmd, pool->bo, QUERY_AVAIL(query), avail, 2);
 }
 
 VKAPI_ATTR void VKAPI_CALL
