@@ -145,6 +145,7 @@ fd4vk_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_maintenance3 = true,
       .KHR_multiview = true,
       .KHR_relaxed_block_layout = true,
+      .KHR_sampler_ycbcr_conversion = true,
       .KHR_shader_draw_parameters = true,
       .KHR_storage_buffer_storage_class = true,
       /* Promoted to 1.2 */
@@ -162,6 +163,7 @@ fd4vk_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_uniform_buffer_standard_layout = true,
       .EXT_host_query_reset = true,
       .EXT_separate_stencil_usage = true,
+      .EXT_ycbcr_image_arrays = true,
       /* Promoted to 1.3 */
       .KHR_copy_commands2 = true,
       .KHR_dynamic_rendering = true,
@@ -203,6 +205,7 @@ fd4vk_get_features(struct vk_features *f)
 
       /* Vulkan 1.1 */
       .multiview = true,
+      .samplerYcbcrConversion = true,
       .shaderDrawParameters = true,
 
       /* Vulkan 1.2 */
@@ -216,6 +219,7 @@ fd4vk_get_features(struct vk_features *f)
 
       .synchronization2 = true,
       .dynamicRendering = true,
+      .ycbcrImageArrays = true,
    };
 }
 

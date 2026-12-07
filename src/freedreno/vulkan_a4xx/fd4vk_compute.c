@@ -28,6 +28,8 @@
 #include "vk_pipeline.h"
 #include "vk_pipeline_layout.h"
 #include "vk_graphics_state.h"
+#include "vk_nir_convert_ycbcr.h"
+#include "vk_ycbcr_conversion.h"
 
 #include "fd4vk_copy_spv.h"
 #include "fd4vk_fill_spv.h"
@@ -58,6 +60,7 @@ struct fd4vk_descriptor {
    struct fd4vk_image_view *iview;
    struct fd4vk_buffer_view *bview;
    struct fd4vk_sampler *sampler;
+   uint32_t plane; /* of iview, for the bound textures of a pipeline */
 };
 
 struct fd4vk_descriptor_set {
@@ -85,8 +88,11 @@ struct fd4vk_pipeline {
    /* UBO index of each (set, binding), likewise */
    uint32_t ubo_base[MESA_VK_MAX_DESCRIPTOR_SETS][32];
    uint32_t ubo_count;
-   /* Texture, sampler and storage image indices, likewise */
+   /* Texture, sampler and storage image indices, likewise; Y'CbCr
+    * bindings take a texture per plane and element (element e, plane p:
+    * tex_base + e * tex_planes + p) */
    uint32_t tex_base[MESA_VK_MAX_DESCRIPTOR_SETS][32];
+   uint8_t tex_planes[MESA_VK_MAX_DESCRIPTOR_SETS][32];
    uint32_t samp_base[MESA_VK_MAX_DESCRIPTOR_SETS][32];
    uint32_t img_base[MESA_VK_MAX_DESCRIPTOR_SETS][32];
    uint32_t tex_count, samp_count, img_count;
@@ -461,9 +467,25 @@ lower_tex_deref(nir_builder *b, nir_tex_instr *tex, void *data)
 
    int idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
    if (idx >= 0) {
-      uint32_t index = 0;
-      nir_def *offset = deref_index(
-         b, nir_src_as_deref(tex->src[idx].src), pipeline->tex_base, &index);
+      nir_deref_instr *deref = nir_src_as_deref(tex->src[idx].src);
+      nir_variable *var = nir_deref_instr_get_variable(deref);
+      uint32_t planes =
+         pipeline->tex_planes[var->data.descriptor_set][var->data.binding];
+      uint32_t index = pipeline->tex_base[var->data.descriptor_set]
+                                         [var->data.binding];
+      nir_def *offset = NULL;
+      if (deref->deref_type == nir_deref_type_array) {
+         if (nir_src_is_const(deref->arr.index))
+            index += nir_src_as_uint(deref->arr.index) * planes;
+         else
+            offset = nir_imul_imm(b, deref->arr.index.ssa, planes);
+      }
+      int p = nir_tex_instr_src_index(tex, nir_tex_src_plane);
+      if (p >= 0) {
+         index += nir_src_as_uint(tex->src[p].src);
+         nir_tex_instr_remove_src(tex, p);
+         idx = nir_tex_instr_src_index(tex, nir_tex_src_texture_deref);
+      }
       nir_tex_instr_remove_src(tex, idx);
       tex->texture_index = index;
       if (offset)
@@ -758,6 +780,50 @@ shared_var_info(const struct glsl_type *type, unsigned *size, unsigned *align)
    *align = comp_size;
 }
 
+/* The Y'CbCr conversion of an immutable sampler, or NULL */
+static const struct vk_ycbcr_conversion_state *
+fd4vk_sampler_ycbcr(const struct fd4vk_sampler *sampler)
+{
+   if (!sampler || !sampler->vk.ycbcr_conversion)
+      return NULL;
+   return &sampler->vk.ycbcr_conversion->state;
+}
+
+/* Textures per element of a binding: one per plane of the formats its
+ * immutable samplers convert */
+static uint32_t
+fd4vk_binding_planes(const struct fd4vk_set_binding *sb)
+{
+   uint32_t planes = 1;
+   if (sb->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER || !sb->immutable)
+      return 1;
+   for (uint32_t e = 0; e < sb->count; e++) {
+      const struct vk_ycbcr_conversion_state *c =
+         fd4vk_sampler_ycbcr(sb->immutable[e]);
+      if (c)
+         planes = MAX2(planes, vk_format_get_plane_count(c->format));
+   }
+   return planes;
+}
+
+static const struct vk_ycbcr_conversion_state *
+lookup_ycbcr(const void *data, uint32_t set, uint32_t binding,
+             uint32_t array_index)
+{
+   const struct vk_pipeline_layout *layout = data;
+   if (set >= layout->set_count || !layout->set_layouts[set])
+      return NULL;
+   const struct fd4vk_set_layout *sl = container_of(
+      layout->set_layouts[set], struct fd4vk_set_layout, vk);
+   if (binding >= sl->binding_count)
+      return NULL;
+   const struct fd4vk_set_binding *sb = &sl->bindings[binding];
+   if (sb->type != VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER ||
+       !sb->immutable || array_index >= sb->count)
+      return NULL;
+   return fd4vk_sampler_ycbcr(sb->immutable[array_index]);
+}
+
 /* Descriptor numbering and push constants of a pipeline layout */
 static void
 pipeline_layout_init(struct fd4vk_pipeline *pipeline,
@@ -779,6 +845,7 @@ pipeline_layout_init(struct fd4vk_pipeline *pipeline,
          pipeline->slot_base[s][b] = slot;
          pipeline->ubo_base[s][b] = ubo;
          pipeline->tex_base[s][b] = tex;
+         pipeline->tex_planes[s][b] = fd4vk_binding_planes(&sl->bindings[b]);
          pipeline->samp_base[s][b] = samp;
          pipeline->img_base[s][b] = img;
          if (fd4vk_is_ssbo(type))
@@ -786,7 +853,7 @@ pipeline_layout_init(struct fd4vk_pipeline *pipeline,
          else if (fd4vk_is_ubo(type))
             ubo += count;
          if (fd4vk_is_texture(type))
-            tex += count;
+            tex += count * pipeline->tex_planes[s][b];
          if (fd4vk_is_sampler(type))
             samp += count;
          if (fd4vk_is_image(type))
@@ -893,6 +960,7 @@ fd4vk_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
                nir_address_format_32bit_offset);
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_push_constant,
                nir_metadata_control_flow, pipeline);
+      NIR_PASS(_, nir, nir_vk_lower_ycbcr_tex, lookup_ycbcr, layout);
       NIR_PASS(_, nir, nir_shader_tex_pass, lower_tex_deref,
                nir_metadata_control_flow, pipeline);
       NIR_PASS(_, nir, nir_shader_tex_pass, lower_tex_ms,
@@ -1393,9 +1461,13 @@ gather_textures(const struct fd4vk_desc_state *ds, struct fd4vk_pipeline *pipeli
          for (uint32_t e = 0; e < sb->count; e++) {
             const struct fd4vk_descriptor *d = &set->descs[sb->first + e];
             uint32_t i;
-            if (fd4vk_is_texture(sb->type) &&
-                (i = pipeline->tex_base[s][b] + e) < FD4VK_MAX_TEX)
-               bound->tex[i] = *d;
+            uint32_t planes = pipeline->tex_planes[s][b];
+            for (uint32_t p = 0; fd4vk_is_texture(sb->type) && p < planes; p++) {
+               if ((i = pipeline->tex_base[s][b] + e * planes + p) < FD4VK_MAX_TEX) {
+                  bound->tex[i] = *d;
+                  bound->tex[i].plane = p;
+               }
+            }
             if (fd4vk_is_sampler(sb->type) &&
                 (i = pipeline->samp_base[s][b] + e) < FD4VK_MAX_TEX)
                bound->samp[i] = d->sampler;
@@ -1437,13 +1509,23 @@ static void
 emit_tex_entry(struct fd_ringbuffer *ring, const struct fd4vk_descriptor *d,
                uint32_t tex0_override, bool override)
 {
-   if (d->iview && d->iview->image->mem) {
+   if (d->iview && d->iview->bo && d->plane &&
+       d->plane < d->iview->plane_count) {
+      const struct fd4vk_image_view *iv = d->iview;
+      const uint32_t *tex = iv->plane[d->plane - 1].tex;
+      OUT_RING(ring, override ? tex0_override : tex[0]);
+      OUT_RING(ring, tex[1]);
+      OUT_RING(ring, tex[2]);
+      OUT_RING(ring, tex[3]);
+      OUT_RELOC(ring, iv->plane[d->plane - 1].bo, iv->plane[d->plane - 1].offset,
+                iv->plane[d->plane - 1].tex4, 0);
+   } else if (d->iview && d->iview->bo) {
       const struct fd4vk_image_view *iv = d->iview;
       OUT_RING(ring, override ? tex0_override : iv->tex[0]);
       OUT_RING(ring, iv->tex[1]);
       OUT_RING(ring, iv->tex[2]);
       OUT_RING(ring, iv->tex[3]);
-      OUT_RELOC(ring, iv->image->mem->bo, iv->offset, iv->tex4, 0);
+      OUT_RELOC(ring, iv->bo, iv->offset, iv->tex4, 0);
    } else if (d->bview) {
       const struct fd4vk_buffer_view *bv = d->bview;
       OUT_RING(ring, override ? tex0_override : bv->tex[0]);
@@ -2062,7 +2144,8 @@ static struct fd4vk_rows
 image_rows(const struct fd4vk_image *image, const VkImageSubresourceLayers *sub,
            VkOffset3D offset, VkExtent3D extent, uint32_t *layers)
 {
-   const struct fdl_layout *l = &image->layout;
+   const uint32_t plane = fd4vk_aspect_plane(sub->aspectMask);
+   const struct fdl_layout *l = fd4vk_image_plane_layout(image, plane);
    enum pipe_format format = l->format;
    uint32_t bw = util_format_get_blockwidth(format);
    uint32_t bh = util_format_get_blockheight(format);
@@ -2074,8 +2157,8 @@ image_rows(const struct fd4vk_image *image, const VkImageSubresourceLayers *sub,
                    : vk_image_subresource_layer_count(&image->vk, sub);
 
    return (struct fd4vk_rows) {
-      .bo = image->mem->bo,
-      .offset = fd4vk_image_offset(image, level, layer) +
+      .bo = image->plane_mem[plane]->bo,
+      .offset = fd4vk_image_plane_offset(image, plane, level, layer) +
                 (offset.y / bh) * fdl_pitch(l, level) +
                 (offset.x / bw) * l->cpp,
       .pitch = fdl_pitch(l, level),
@@ -2088,10 +2171,12 @@ buffer_image_copy(struct fd4vk_cmd_buffer *cmd, struct fd4vk_buffer *buffer,
                   struct fd4vk_image *image, const VkBufferImageCopy2 *r,
                   bool to_image)
 {
-   enum pipe_format format = image->layout.format;
+   const struct fdl_layout *l = fd4vk_image_plane_layout(
+      image, fd4vk_aspect_plane(r->imageSubresource.aspectMask));
+   enum pipe_format format = l->format;
    uint32_t bw = util_format_get_blockwidth(format);
    uint32_t bh = util_format_get_blockheight(format);
-   uint32_t cpp = image->layout.cpp;
+   uint32_t cpp = l->cpp;
    VkExtent3D extent = vk_image_sanitize_extent(&image->vk, r->imageExtent);
    uint32_t row_len = r->bufferRowLength ? r->bufferRowLength : extent.width;
    uint32_t img_h = r->bufferImageHeight ? r->bufferImageHeight : extent.height;
@@ -2176,15 +2261,19 @@ fd4vk_CmdCopyImage2(VkCommandBuffer commandBuffer,
 
    for (uint32_t i = 0; i < pInfo->regionCount; i++) {
       const VkImageCopy2 *r = &pInfo->pRegions[i];
-      enum pipe_format sfmt = src->layout.format;
-      enum pipe_format dfmt = dst->layout.format;
+      const struct fdl_layout *sl = fd4vk_image_plane_layout(
+         src, fd4vk_aspect_plane(r->srcSubresource.aspectMask));
+      const struct fdl_layout *dl_ = fd4vk_image_plane_layout(
+         dst, fd4vk_aspect_plane(r->dstSubresource.aspectMask));
+      enum pipe_format sfmt = sl->format;
+      enum pipe_format dfmt = dl_->format;
       VkExtent3D extent = vk_image_sanitize_extent(&src->vk, r->extent);
-      uint32_t sl, dl;
+      uint32_t sn, dn;
 
       struct fd4vk_rows s = image_rows(src, &r->srcSubresource,
                                        vk_image_sanitize_offset(&src->vk,
                                                                 r->srcOffset),
-                                       extent, &sl);
+                                       extent, &sn);
       /* Compressed <-> uncompressed copies count source blocks */
       VkExtent3D dext = {
          DIV_ROUND_UP(extent.width, util_format_get_blockwidth(sfmt)) *
@@ -2196,17 +2285,17 @@ fd4vk_CmdCopyImage2(VkCommandBuffer commandBuffer,
       struct fd4vk_rows d = image_rows(dst, &r->dstSubresource,
                                        vk_image_sanitize_offset(&dst->vk,
                                                                 r->dstOffset),
-                                       dext, &dl);
+                                       dext, &dn);
       uint32_t row_bytes =
          DIV_ROUND_UP(extent.width, util_format_get_blockwidth(sfmt)) *
-         src->layout.cpp;
+         sl->cpp;
       uint32_t rows =
          DIV_ROUND_UP(extent.height, util_format_get_blockheight(sfmt));
 
       /* 2D layers <-> 3D slices: the 2D side has the count */
       bool s3 = src->vk.image_type == VK_IMAGE_TYPE_3D;
       bool d3 = dst->vk.image_type == VK_IMAGE_TYPE_3D;
-      uint32_t layers = s3 == d3 ? MIN2(sl, dl) : s3 ? dl : sl;
+      uint32_t layers = s3 == d3 ? MIN2(sn, dn) : s3 ? dn : sn;
       VkImageAspectFlags aspect = r->srcSubresource.aspectMask;
       if (sfmt == PIPE_FORMAT_Z24_UNORM_S8_UINT &&
           aspect != (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {

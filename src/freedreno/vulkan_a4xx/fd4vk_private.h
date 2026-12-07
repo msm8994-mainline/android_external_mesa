@@ -118,10 +118,35 @@ struct fd4vk_buffer {
 
 struct fd4vk_image {
    struct vk_image vk;
-   struct fdl_layout layout;
+   struct fdl_layout layout; /* of plane 0 */
    struct fd4vk_device_memory *mem;
    uint64_t offset;
+   uint64_t size; /* of all planes */
+
+   /* Multi-planar (Y'CbCr) formats: the layouts of planes 1 and 2, and
+    * where each plane starts in the image */
+   uint32_t plane_count;
+   struct fdl_layout plane_layout[2];
+   uint64_t plane_offset[3];
+   /* The memory each plane is bound to (all the same unless disjoint) */
+   struct fd4vk_device_memory *plane_mem[3];
+   uint64_t plane_mem_offset[3];
 };
+
+/* The plane of a single-plane aspect */
+static inline uint32_t
+fd4vk_aspect_plane(VkImageAspectFlags aspect)
+{
+   return (aspect & VK_IMAGE_ASPECT_PLANE_2_BIT)   ? 2
+          : (aspect & VK_IMAGE_ASPECT_PLANE_1_BIT) ? 1
+                                                   : 0;
+}
+
+static inline const struct fdl_layout *
+fd4vk_image_plane_layout(const struct fd4vk_image *image, uint32_t plane)
+{
+   return plane ? &image->plane_layout[plane - 1] : &image->layout;
+}
 
 /* State for the storage image (SSBO) slot, as struct fd4_image */
 struct fd4vk_storage_state {
@@ -144,6 +169,17 @@ struct fd4vk_image_view {
    uint32_t tex4;   /* or-ed into the address dword */
    uint16_t swizzle_key;
    struct fd4vk_storage_state storage;
+   struct fd_bo *bo; /* of the view's plane */
+
+   /* Views with a Y'CbCr conversion sample every plane: the descriptors of
+    * planes 1 and 2 (plane 0 is the above) */
+   uint32_t plane_count;
+   struct {
+      uint32_t tex[4];
+      uint32_t tex4;
+      uint64_t offset;
+      struct fd_bo *bo;
+   } plane[2];
 };
 
 struct fd4vk_buffer_view {
@@ -314,6 +350,9 @@ enum pipe_format fd4vk_pipe_format(VkFormat vk_format,
                                    VkImageAspectFlags aspect);
 uint64_t fd4vk_image_offset(const struct fd4vk_image *image, uint32_t level,
                             uint32_t layer);
+uint64_t fd4vk_image_plane_offset(const struct fd4vk_image *image,
+                                  uint32_t plane, uint32_t level,
+                                  uint32_t layer);
 void fd4vk_image_view_init(struct fd4vk_image_view *view,
                            struct fd4vk_image *image,
                            VkImageViewType view_type, VkFormat vk_format,

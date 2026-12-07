@@ -133,6 +133,22 @@ fd4vk_format_is_depth(enum pipe_format format)
    return fd4_pipe2depth(format) != (enum a4xx_depth_format)~0;
 }
 
+/* Multi-planar Y'CbCr formats whose planes are all R8 or R8G8: each plane
+ * is sampled as its own texture, and the shader converts */
+static bool
+fd4vk_ycbcr_format(VkFormat vk_format)
+{
+   const struct vk_format_ycbcr_info *info = vk_format_get_ycbcr_info(vk_format);
+   if (!info || info->n_planes < 2)
+      return false;
+   for (unsigned p = 0; p < info->n_planes; p++) {
+      if (info->planes[p].format != VK_FORMAT_R8_UNORM &&
+          info->planes[p].format != VK_FORMAT_R8G8_UNORM)
+         return false;
+   }
+   return true;
+}
+
 static VkFormatFeatureFlags2
 fd4vk_image_features(VkFormat vk_format)
 {
@@ -140,11 +156,21 @@ fd4vk_image_features(VkFormat vk_format)
    const struct util_format_description *desc;
    VkFormatFeatureFlags2 f = 0;
 
+   if (fd4vk_ycbcr_format(vk_format))
+      return VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_BIT |
+             VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_FILTER_LINEAR_BIT |
+             VK_FORMAT_FEATURE_2_TRANSFER_SRC_BIT |
+             VK_FORMAT_FEATURE_2_TRANSFER_DST_BIT |
+             VK_FORMAT_FEATURE_2_MIDPOINT_CHROMA_SAMPLES_BIT |
+             VK_FORMAT_FEATURE_2_COSITED_CHROMA_SAMPLES_BIT |
+             VK_FORMAT_FEATURE_2_SAMPLED_IMAGE_YCBCR_CONVERSION_LINEAR_FILTER_BIT |
+             VK_FORMAT_FEATURE_2_DISJOINT_BIT;
+
    if (format == PIPE_FORMAT_NONE)
       return 0;
    desc = util_format_description(format);
 
-   /* No separate stencil planes or multi-planar formats yet */
+   /* No separate stencil planes, other multi-planar formats */
    if (vk_format_is_depth_or_stencil(vk_format) &&
        format != PIPE_FORMAT_Z16_UNORM &&
        format != PIPE_FORMAT_Z24_UNORM_S8_UINT &&
@@ -304,8 +330,15 @@ fd4vk_GetPhysicalDeviceImageFormatProperties2(
    }
    p->maxMipLevels = util_logbase2(max) + 1;
    p->sampleCounts = VK_SAMPLE_COUNT_1_BIT;
+   const uint32_t plane_count = vk_format_get_plane_count(info->format);
+   if (plane_count > 1) {
+      /* Y'CbCr: 2D, one level */
+      if (info->type != VK_IMAGE_TYPE_2D)
+         return VK_ERROR_FORMAT_NOT_SUPPORTED;
+      p->maxMipLevels = 1;
+   }
    /* 4x MSAA in GMEM: 2D, optimal, renderable, no cube */
-   if (info->type == VK_IMAGE_TYPE_2D &&
+   if (info->type == VK_IMAGE_TYPE_2D && plane_count == 1 &&
        info->tiling == VK_IMAGE_TILING_OPTIMAL &&
        !(info->flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) &&
        (f & (VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT |
@@ -340,7 +373,7 @@ fd4vk_GetPhysicalDeviceImageFormatProperties2(
          break;
       case VK_STRUCTURE_TYPE_SAMPLER_YCBCR_CONVERSION_IMAGE_FORMAT_PROPERTIES:
          ((VkSamplerYcbcrConversionImageFormatProperties *)ext)
-            ->combinedImageSamplerDescriptorCount = 1;
+            ->combinedImageSamplerDescriptorCount = plane_count;
          break;
       default:
          break;
@@ -353,12 +386,10 @@ fd4vk_GetPhysicalDeviceImageFormatProperties2(
 /* Images */
 
 static void
-fd4vk_image_layout(struct fd4vk_image *image)
+fd4vk_plane_layout(struct fd4vk_image *image, struct fdl_layout *l,
+                   VkFormat vk_format, uint32_t width, uint32_t height)
 {
-   struct fdl_layout *l = &image->layout;
-   enum pipe_format format = vk_format_to_pipe_format(image->vk.format);
-   uint32_t width = image->vk.extent.width;
-   uint32_t height = image->vk.extent.height;
+   enum pipe_format format = vk_format_to_pipe_format(vk_format);
    uint32_t depth = image->vk.extent.depth;
    uint32_t layers_in_level, alignment, size = 0;
 
@@ -415,25 +446,55 @@ fd4vk_image_layout(struct fd4vk_image *image)
    l->size = size;
 }
 
-/* A gralloc buffer's layout: linear, at its pitch */
+/* Every plane in one memory binding, each on a page of its own */
+static void
+fd4vk_image_layout(struct fd4vk_image *image)
+{
+   const VkFormat format = image->vk.format;
+
+   image->plane_count = vk_format_get_plane_count(format);
+   image->size = 0;
+   for (uint32_t p = 0; p < image->plane_count; p++) {
+      struct fdl_layout *l = p ? &image->plane_layout[p - 1] : &image->layout;
+      VkFormat plane_format =
+         image->plane_count > 1 ? vk_format_get_plane_format(format, p) : format;
+      fd4vk_plane_layout(image, l, plane_format,
+                         vk_format_get_plane_width(format, p, image->vk.extent.width),
+                         vk_format_get_plane_height(format, p, image->vk.extent.height));
+      /* Disjoint planes each start their own binding */
+      image->plane_offset[p] =
+         (image->vk.create_flags & VK_IMAGE_CREATE_DISJOINT_BIT) ? 0 : image->size;
+      image->size = align64(image->size + l->size, 4096);
+   }
+}
+
+/* A gralloc buffer's layout: linear, at its pitch, planes where the buffer
+ * has them */
 static VkResult
 fd4vk_image_set_gralloc_layout(struct fd4vk_image *image,
                                const VkImageDrmFormatModifierExplicitCreateInfoEXT *eci)
 {
    if (eci->drmFormatModifier != DRM_FORMAT_MOD_LINEAR ||
-       eci->drmFormatModifierPlaneCount != 1)
+       eci->drmFormatModifierPlaneCount != image->plane_count)
       return VK_ERROR_INVALID_EXTERNAL_HANDLE;
 
-   const VkSubresourceLayout *plane = &eci->pPlaneLayouts[0];
-   image->layout.pitch0 = plane->rowPitch;
-   /* 32-byte aligned, as the RB pitch fields need */
-   image->layout.pitchalign = 5;
-   image->layout.slices[0].offset = plane->offset;
-   image->layout.slices[0].size0 =
-      plane->rowPitch * util_format_get_nblocksy(image->layout.format,
-                                                 image->vk.extent.height);
-   image->layout.size = plane->offset + image->layout.slices[0].size0;
-   image->layout.layer_size = align64(image->layout.size, 4096);
+   image->size = 0;
+   for (uint32_t p = 0; p < image->plane_count; p++) {
+      const VkSubresourceLayout *plane = &eci->pPlaneLayouts[p];
+      struct fdl_layout *l = p ? &image->plane_layout[p - 1] : &image->layout;
+      uint32_t height = vk_format_get_plane_height(image->vk.format, p,
+                                                   image->vk.extent.height);
+      l->pitch0 = plane->rowPitch;
+      /* 32-byte aligned, as the RB pitch fields need */
+      l->pitchalign = 5;
+      l->slices[0].offset = 0;
+      l->slices[0].size0 =
+         plane->rowPitch * util_format_get_nblocksy(l->format, height);
+      l->size = l->slices[0].size0;
+      l->layer_size = align64(l->size, 4096);
+      image->plane_offset[p] = plane->offset;
+      image->size = MAX2(image->size, plane->offset + l->size);
+   }
    return VK_SUCCESS;
 }
 
@@ -487,9 +548,16 @@ fd4vk_GetImageMemoryRequirements2(VkDevice _device,
                                   VkMemoryRequirements2 *pMemoryRequirements)
 {
    VK_FROM_HANDLE(fd4vk_image, image, pInfo->image);
+   uint64_t size = image->size;
+
+   const VkImagePlaneMemoryRequirementsInfo *plane_info =
+      vk_find_struct_const(pInfo->pNext, IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO);
+   if (plane_info && (image->vk.create_flags & VK_IMAGE_CREATE_DISJOINT_BIT))
+      size = fd4vk_image_plane_layout(
+         image, fd4vk_aspect_plane(plane_info->planeAspect))->size;
 
    pMemoryRequirements->memoryRequirements = (VkMemoryRequirements) {
-      .size = align64(image->layout.size, 4096),
+      .size = align64(size, 4096),
       .alignment = 4096,
       .memoryTypeBits = 1,
    };
@@ -526,13 +594,40 @@ fd4vk_BindImageMemory2(VkDevice _device, uint32_t count,
       VK_FROM_HANDLE(fd4vk_image, image, pBindInfos[i].image);
       VK_FROM_HANDLE(fd4vk_device_memory, mem, pBindInfos[i].memory);
 
+#ifdef VK_USE_PLATFORM_ANDROID_KHR
+      /* Swapchain images with deferred allocation get their gralloc buffer
+       * here, with no memory: import it as at creation */
+      if (!mem && vk_find_struct_const(pBindInfos[i].pNext, NATIVE_BUFFER_ANDROID)) {
+         VK_FROM_HANDLE(fd4vk_device, device, _device);
+         const VkImageCreateInfo ci = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .pNext = pBindInfos[i].pNext,
+         };
+         VkImageDrmFormatModifierExplicitCreateInfoEXT eci;
+         VkSubresourceLayout planes[1];
+         image->vk.android_buffer_type = ANDROID_BUFFER_NATIVE;
+         VkResult result = vk_android_get_anb_layout(&ci, &eci, planes, 1);
+         if (result == VK_SUCCESS)
+            result = fd4vk_image_set_gralloc_layout(image, &eci);
+         if (result == VK_SUCCESS)
+            result = vk_android_import_anb(&device->vk, &ci, NULL, &image->vk);
+         const VkBindMemoryStatus *status =
+            vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS);
+         if (status && status->pResult)
+            *status->pResult = result;
+         if (result != VK_SUCCESS)
+            return vk_error(image, result);
+         continue;
+      }
+#endif
+
 #if defined(VK_USE_PLATFORM_ANDROID_KHR) && ANDROID_API_LEVEL >= 26
       /* AHB images get their layout from the buffer they are bound to */
       if (vk_image_is_android_hardware_buffer(&image->vk)) {
          VkImageDrmFormatModifierExplicitCreateInfoEXT eci;
-         VkSubresourceLayout planes[1];
+         VkSubresourceLayout planes[3];
          VkResult result = mem->vk.ahardware_buffer
-            ? vk_android_get_ahb_layout(mem->vk.ahardware_buffer, &eci, planes, 1)
+            ? vk_android_get_ahb_layout(mem->vk.ahardware_buffer, &eci, planes, 3)
             : VK_ERROR_INVALID_EXTERNAL_HANDLE;
          if (result == VK_SUCCESS)
             result = fd4vk_image_set_gralloc_layout(image, &eci);
@@ -546,8 +641,20 @@ fd4vk_BindImageMemory2(VkDevice _device, uint32_t count,
       }
 #endif
 
-      image->mem = mem;
-      image->offset = pBindInfos[i].memoryOffset;
+      const VkBindImagePlaneMemoryInfo *plane_info =
+         vk_find_struct_const(pBindInfos[i].pNext, BIND_IMAGE_PLANE_MEMORY_INFO);
+      if (plane_info && (image->vk.create_flags & VK_IMAGE_CREATE_DISJOINT_BIT)) {
+         uint32_t p = fd4vk_aspect_plane(plane_info->planeAspect);
+         image->plane_mem[p] = mem;
+         image->plane_mem_offset[p] = pBindInfos[i].memoryOffset;
+      } else {
+         for (uint32_t p = 0; p < ARRAY_SIZE(image->plane_mem); p++) {
+            image->plane_mem[p] = mem;
+            image->plane_mem_offset[p] = pBindInfos[i].memoryOffset;
+         }
+      }
+      image->mem = image->plane_mem[0];
+      image->offset = image->plane_mem_offset[0];
 
       const VkBindMemoryStatus *status =
          vk_find_struct_const(pBindInfos[i].pNext, BIND_MEMORY_STATUS);
@@ -564,11 +671,13 @@ fd4vk_GetImageSubresourceLayout2KHR(VkDevice _device, VkImage _image,
 {
    VK_FROM_HANDLE(fd4vk_image, image, _image);
    const VkImageSubresource *sub = &pSubresource->imageSubresource;
-   const struct fdl_layout *l = &image->layout;
+   uint32_t plane = fd4vk_aspect_plane(sub->aspectMask);
+   const struct fdl_layout *l = fd4vk_image_plane_layout(image, plane);
    uint32_t level = sub->mipLevel;
 
    pLayout->subresourceLayout = (VkSubresourceLayout) {
-      .offset = fdl_surface_offset(l, level, sub->arrayLayer),
+      .offset = image->plane_offset[plane] +
+                fdl_surface_offset(l, level, sub->arrayLayer),
       .size = l->slices[level].size0 *
               (image->vk.image_type == VK_IMAGE_TYPE_3D
                   ? u_minify(image->vk.extent.depth, level)
@@ -580,10 +689,19 @@ fd4vk_GetImageSubresourceLayout2KHR(VkDevice _device, VkImage _image,
 }
 
 uint64_t
+fd4vk_image_plane_offset(const struct fd4vk_image *image, uint32_t plane,
+                         uint32_t level, uint32_t layer)
+{
+   return image->plane_mem_offset[plane] + image->plane_offset[plane] +
+          fdl_surface_offset(fd4vk_image_plane_layout(image, plane), level,
+                             layer);
+}
+
+uint64_t
 fd4vk_image_offset(const struct fd4vk_image *image, uint32_t level,
                    uint32_t layer)
 {
-   return image->offset + fdl_surface_offset(&image->layout, level, layer);
+   return fd4vk_image_plane_offset(image, 0, level, layer);
 }
 
 /* Image views */
@@ -642,15 +760,19 @@ sampler_swizzle_key(enum pipe_format format, uint32_t texconst0)
    return key;
 }
 
-void
-fd4vk_image_view_init(struct fd4vk_image_view *view, struct fd4vk_image *image,
-                      VkImageViewType view_type, VkFormat vk_format,
-                      VkImageAspectFlags aspects, uint32_t base_level,
-                      uint32_t levels, uint32_t base_layer, uint32_t layers,
-                      const VkComponentMapping *swizzle)
+static void
+view_init_plane(struct fd4vk_image_view *view, struct fd4vk_image *image,
+                uint32_t plane, VkImageViewType view_type, VkFormat vk_format,
+                VkImageAspectFlags aspects, uint32_t base_level,
+                uint32_t levels, uint32_t base_layer, uint32_t layers,
+                const VkComponentMapping *swizzle)
 {
    enum pipe_format format = fd4vk_pipe_format(vk_format, aspects);
-   const struct fdl_layout *l = &image->layout;
+   const struct fdl_layout *l = fd4vk_image_plane_layout(image, plane);
+   const uint32_t width0 =
+      vk_format_get_plane_width(image->vk.format, plane, image->vk.extent.width);
+   const uint32_t height0 =
+      vk_format_get_plane_height(image->vk.format, plane, image->vk.extent.height);
    enum pipe_format ms_orig = PIPE_FORMAT_NONE;
    if (image->vk.samples > 1 && fd4vk_ms_format(format) != format) {
       ms_orig = format;
@@ -663,7 +785,9 @@ fd4vk_image_view_init(struct fd4vk_image_view *view, struct fd4vk_image *image,
    view->base_level = base_level;
    view->base_layer = base_layer;
    view->layers = layers;
-   view->offset = fd4vk_image_offset(image, lvl, base_layer);
+   view->offset = fd4vk_image_plane_offset(image, plane, lvl, base_layer);
+   view->bo = image->plane_mem[plane] ? image->plane_mem[plane]->bo : NULL;
+   view->plane_count = 1;
 
    enum pipe_format tex_format = fd4vk_sample_format(format);
    /* IDENTITY (internal views pass a zeroed mapping) is the channel itself */
@@ -698,9 +822,9 @@ fd4vk_image_view_init(struct fd4vk_image_view *view, struct fd4vk_image *image,
                   A4XX_TEX_CONST_0_MIPLVLS(levels - 1) | swiz |
                   COND(util_format_is_srgb(format), A4XX_TEX_CONST_0_SRGB);
    /* multisampled: 4x as wide, a texel per sample */
-   view->tex[1] = A4XX_TEX_CONST_1_WIDTH(u_minify(image->vk.extent.width, lvl) *
+   view->tex[1] = A4XX_TEX_CONST_1_WIDTH(u_minify(width0, lvl) *
                                          image->vk.samples) |
-                  A4XX_TEX_CONST_1_HEIGHT(u_minify(image->vk.extent.height, lvl));
+                  A4XX_TEX_CONST_1_HEIGHT(u_minify(height0, lvl));
    view->tex[2] = A4XX_TEX_CONST_2_PITCHALIGN(l->pitchalign - 5) |
                   A4XX_TEX_CONST_2_PITCH(fdl_pitch(l, lvl));
    if (format == PIPE_FORMAT_X24S8_UINT)
@@ -735,8 +859,8 @@ fd4vk_image_view_init(struct fd4vk_image_view *view, struct fd4vk_image *image,
    /* Storage image state, as translate_image() */
    view->storage.cpp = l->cpp;
    view->storage.pitch = fdl_pitch(l, lvl);
-   view->storage.width = u_minify(image->vk.extent.width, lvl);
-   view->storage.height = u_minify(image->vk.extent.height, lvl);
+   view->storage.width = u_minify(width0, lvl);
+   view->storage.height = u_minify(height0, lvl);
    view->storage.fmt = fd4_pipe2color(format);
    view->storage.pitchalign = l->pitchalign - 5;
    view->storage.type = tex_type(view_type) == A4XX_TEX_CUBE
@@ -749,6 +873,46 @@ fd4vk_image_view_init(struct fd4vk_image_view *view, struct fd4vk_image *image,
       view->storage.array_pitch = l->layer_size;
       view->storage.depth = layers;
    }
+}
+
+void
+fd4vk_image_view_init(struct fd4vk_image_view *view, struct fd4vk_image *image,
+                      VkImageViewType view_type, VkFormat vk_format,
+                      VkImageAspectFlags aspects, uint32_t base_level,
+                      uint32_t levels, uint32_t base_layer, uint32_t layers,
+                      const VkComponentMapping *swizzle)
+{
+   const VkImageAspectFlags planes = aspects & (VK_IMAGE_ASPECT_PLANE_0_BIT |
+                                                VK_IMAGE_ASPECT_PLANE_1_BIT |
+                                                VK_IMAGE_ASPECT_PLANE_2_BIT);
+
+   /* One plane (single-plane formats, or views of one plane) */
+   if (image->plane_count == 1 || util_bitcount(planes) <= 1) {
+      view_init_plane(view, image, fd4vk_aspect_plane(aspects), view_type,
+                      vk_format, aspects, base_level, levels, base_layer,
+                      layers, swizzle);
+      return;
+   }
+
+   /* Every plane, for a Y'CbCr conversion: the sampler's conversion does
+    * the swizzle */
+   const VkComponentMapping identity = { 0 };
+   view_init_plane(view, image, 0, view_type,
+                   vk_format_get_plane_format(image->vk.format, 0),
+                   VK_IMAGE_ASPECT_PLANE_0_BIT, base_level, levels, base_layer,
+                   layers, &identity);
+   for (uint32_t p = 1; p < image->plane_count; p++) {
+      struct fd4vk_image_view pv;
+      view_init_plane(&pv, image, p, view_type,
+                      vk_format_get_plane_format(image->vk.format, p),
+                      VK_IMAGE_ASPECT_PLANE_0_BIT << p, base_level, levels,
+                      base_layer, layers, &identity);
+      memcpy(view->plane[p - 1].tex, pv.tex, sizeof(pv.tex));
+      view->plane[p - 1].tex4 = pv.tex4;
+      view->plane[p - 1].offset = pv.offset;
+      view->plane[p - 1].bo = pv.bo;
+   }
+   view->plane_count = image->plane_count;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL

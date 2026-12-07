@@ -127,6 +127,7 @@ lower_alpha_to_coverage(nir_shader *nir, unsigned samples)
 /* NIR of a graphics stage, lowered like compute shaders plus I/O */
 static nir_shader *
 gfx_stage_to_nir(struct fd4vk_device *device, struct fd4vk_pipeline *pipeline,
+                 const struct vk_pipeline_layout *layout,
                  const VkPipelineShaderStageCreateInfo *stage, VkResult *result)
 {
    struct ir3_compiler *compiler = device->pdev->compiler;
@@ -181,6 +182,7 @@ gfx_stage_to_nir(struct fd4vk_device *device, struct fd4vk_pipeline *pipeline,
       };
       NIR_PASS(_, nir, nir_lower_input_attachments, &att);
    }
+   NIR_PASS(_, nir, nir_vk_lower_ycbcr_tex, lookup_ycbcr, layout);
    NIR_PASS(_, nir, nir_shader_tex_pass, lower_tex_deref,
             nir_metadata_control_flow, pipeline);
    NIR_PASS(_, nir, nir_shader_tex_pass, lower_tex_ms,
@@ -257,10 +259,10 @@ gfx_pipeline_compile(struct fd4vk_device *device,
    pipeline->per_sample = ms && ms->sampleShadingEnable &&
                           ms->minSampleShading * pipeline->raster_samples > 1.0f;
 
-   nir_shader *vs = gfx_stage_to_nir(device, pipeline, vs_info, &result);
+   nir_shader *vs = gfx_stage_to_nir(device, pipeline, layout, vs_info, &result);
    if (!vs)
       return result;
-   nir_shader *fs = fs_info ? gfx_stage_to_nir(device, pipeline, fs_info, &result)
+   nir_shader *fs = fs_info ? gfx_stage_to_nir(device, pipeline, layout, fs_info, &result)
                             : empty_fs(device);
    if (!fs) {
       ralloc_free(vs);
