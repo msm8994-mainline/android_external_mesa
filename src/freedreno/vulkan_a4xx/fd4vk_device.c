@@ -168,8 +168,15 @@ fd4vk_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_copy_commands2 = true,
       .KHR_dynamic_rendering = true,
       .KHR_format_feature_flags2 = true,
+      .KHR_shader_non_semantic_info = true,
+      .KHR_shader_terminate_invocation = true,
+      .KHR_zero_initialize_workgroup_memory = true,
       .EXT_extended_dynamic_state = true,
       .EXT_extended_dynamic_state2 = true,
+      .EXT_private_data = true,
+      /* Others */
+      .KHR_index_type_uint8 = true,
+      .EXT_index_type_uint8 = true,
 #ifdef VK_USE_PLATFORM_ANDROID_KHR
       .ANDROID_native_buffer = true,
       .ANDROID_external_memory_android_hardware_buffer = true,
@@ -223,9 +230,13 @@ fd4vk_get_features(struct vk_features *f)
 
       .synchronization2 = true,
       .dynamicRendering = true,
+      .shaderTerminateInvocation = true,
+      .shaderZeroInitializeWorkgroupMemory = true,
       .extendedDynamicState = true,
       .extendedDynamicState2 = true,
       .extendedDynamicState2LogicOp = true,
+      .privateData = true,
+      .indexTypeUint8 = true,
       .ycbcrImageArrays = true,
    };
 }

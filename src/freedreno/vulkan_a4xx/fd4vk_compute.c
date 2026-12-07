@@ -941,6 +941,10 @@ fd4vk_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
       NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
                shared_var_info);
+      if (nir->info.zero_initialize_shared_memory && nir->info.shared_size) {
+         NIR_PASS(_, nir, nir_zero_initialize_shared_memory,
+                  align(nir->info.shared_size, 16), 16);
+      }
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
                nir_address_format_32bit_offset);
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_device_index,
