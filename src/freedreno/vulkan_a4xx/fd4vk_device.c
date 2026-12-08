@@ -148,6 +148,7 @@ fd4vk_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_buffer_device_address = true,
       .EXT_shader_demote_to_helper_invocation = true,
       .KHR_vulkan_memory_model = true,
+      .EXT_inline_uniform_block = true,
       .KHR_maintenance4 = true,
       .KHR_multiview = true,
       .KHR_relaxed_block_layout = true,
@@ -255,6 +256,7 @@ fd4vk_get_features(struct vk_features *f)
       /* SPIR-V scopes and semantics; ir3 orders memory with its barriers */
       .vulkanMemoryModel = true,
       .vulkanMemoryModelDeviceScope = true,
+      .inlineUniformBlock = true,
       .pipelineCreationCacheControl = true,
       .subgroupSizeControl = true,
       .computeFullSubgroups = true,
@@ -388,6 +390,13 @@ fd4vk_get_properties(struct fd4vk_physical_device *pdev,
       .maxSubgroupSize = 1,
       .maxComputeWorkgroupSubgroups = 128,
       .requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT,
+      /* inline uniform blocks are UBOs in the descriptor set's memory */
+      .maxInlineUniformBlockSize = 256,
+      .maxPerStageDescriptorInlineUniformBlocks = 4,
+      .maxPerStageDescriptorUpdateAfterBindInlineUniformBlocks = 4,
+      .maxDescriptorSetInlineUniformBlocks = 4,
+      .maxDescriptorSetUpdateAfterBindInlineUniformBlocks = 4,
+      .maxInlineUniformTotalSize = 1024,
 
       /* Vulkan 1.2 */
       .driverID = VK_DRIVER_ID_MESA_TURNIP,

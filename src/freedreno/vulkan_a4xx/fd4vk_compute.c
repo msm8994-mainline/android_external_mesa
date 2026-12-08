@@ -44,12 +44,16 @@ struct fd4vk_set_binding {
    uint32_t count;
    uint32_t first; /* index of its first descriptor in the set */
    struct fd4vk_sampler **immutable; /* or NULL */
+   /* Inline uniform blocks: one UBO descriptor over this many bytes of the
+    * set's inline data, at inline_offset */
+   uint32_t inline_size, inline_offset;
 };
 
 struct fd4vk_set_layout {
    struct vk_descriptor_set_layout vk;
    uint32_t binding_count;
    uint32_t descriptor_count;
+   uint32_t inline_size; /* bytes of inline uniform block data */
    struct fd4vk_set_binding bindings[];
 };
 
@@ -67,6 +71,9 @@ struct fd4vk_descriptor_set {
    struct vk_object_base base;
    struct list_head link; /* in its pool */
    struct fd4vk_set_layout *layout;
+   /* inline uniform block data, read by shaders as UBOs */
+   struct fd_bo *inline_bo;
+   uint8_t *inline_map;
    struct fd4vk_descriptor descs[];
 };
 
@@ -142,7 +149,8 @@ static bool
 fd4vk_is_ubo(VkDescriptorType type)
 {
    return type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
-          type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+          type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC ||
+          type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK;
 }
 
 static bool
@@ -211,6 +219,11 @@ fd4vk_CreateDescriptorSetLayout(VkDevice _device,
       const VkDescriptorSetLayoutBinding *b = &pCreateInfo->pBindings[i];
       layout->bindings[b->binding].type = b->descriptorType;
       layout->bindings[b->binding].count = b->descriptorCount;
+      if (b->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+         /* descriptorCount is the block's size in bytes */
+         layout->bindings[b->binding].count = 1;
+         layout->bindings[b->binding].inline_size = b->descriptorCount;
+      }
       if (fd4vk_is_sampler(b->descriptorType) && b->pImmutableSamplers) {
          layout->bindings[b->binding].immutable = immutable;
          for (uint32_t j = 0; j < b->descriptorCount; j++)
@@ -220,6 +233,12 @@ fd4vk_CreateDescriptorSetLayout(VkDevice _device,
    for (uint32_t i = 0; i < n; i++) {
       layout->bindings[i].first = layout->descriptor_count;
       layout->descriptor_count += layout->bindings[i].count;
+      if (layout->bindings[i].inline_size) {
+         /* UBO offsets are 64-byte aligned */
+         layout->bindings[i].inline_offset = align(layout->inline_size, 64);
+         layout->inline_size = layout->bindings[i].inline_offset +
+                               layout->bindings[i].inline_size;
+      }
    }
 
    *pSetLayout = fd4vk_set_layout_to_handle(layout);
@@ -233,9 +252,7 @@ fd4vk_GetDescriptorSetLayoutSupport(VkDevice _device,
 {
    bool ok = true;
    for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++)
-      ok &= pCreateInfo->pBindings[i].descriptorType !=
-               VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK &&
-            pCreateInfo->pBindings[i].binding < 32;
+      ok &= pCreateInfo->pBindings[i].binding < 32;
    pSupport->supported = ok;
 }
 
@@ -261,6 +278,8 @@ static void
 fd4vk_set_free(struct fd4vk_device *device, struct fd4vk_descriptor_set *set)
 {
    list_del(&set->link);
+   if (set->inline_bo)
+      fd_bo_del(set->inline_bo);
    vk_descriptor_set_layout_unref(&device->vk, &set->layout->vk);
    vk_object_free(&device->vk, NULL, set);
 }
@@ -314,12 +333,37 @@ fd4vk_AllocateDescriptorSets(VkDevice _device,
       }
       set->layout = layout;
       vk_descriptor_set_layout_ref(&layout->vk);
+      list_addtail(&set->link, &pool->sets);
+      if (layout->inline_size) {
+         set->inline_bo = fd_bo_new(device->dev, align(layout->inline_size, 4096),
+                                    FD_BO_HINT_BUFFER, "vk inline uniforms");
+         set->inline_map = set->inline_bo ? fd_bo_map(set->inline_bo) : NULL;
+         if (!set->inline_map) {
+            pDescriptorSets[i] = fd4vk_descriptor_set_to_handle(set);
+            for (uint32_t j = 0; j <= i; j++) {
+               VK_FROM_HANDLE(fd4vk_descriptor_set, s, pDescriptorSets[j]);
+               fd4vk_set_free(device, s);
+               pDescriptorSets[j] = VK_NULL_HANDLE;
+            }
+            return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+         }
+         memset(set->inline_map, 0, layout->inline_size);
+         for (uint32_t b = 0; b < layout->binding_count; b++) {
+            const struct fd4vk_set_binding *sb = &layout->bindings[b];
+            if (!sb->inline_size)
+               continue;
+            set->descs[sb->first] = (struct fd4vk_descriptor) {
+               .bo = set->inline_bo,
+               .offset = sb->inline_offset,
+               .range = sb->inline_size,
+            };
+         }
+      }
       for (uint32_t b = 0; b < layout->binding_count; b++) {
          const struct fd4vk_set_binding *sb = &layout->bindings[b];
          for (uint32_t e = 0; sb->immutable && e < sb->count; e++)
             set->descs[sb->first + e].sampler = sb->immutable[e];
       }
-      list_addtail(&set->link, &pool->sets);
       pDescriptorSets[i] = fd4vk_descriptor_set_to_handle(set);
    }
    return VK_SUCCESS;
@@ -349,6 +393,18 @@ fd4vk_UpdateDescriptorSets(VkDevice _device, uint32_t writeCount,
       const VkWriteDescriptorSet *w = &pWrites[i];
       VK_FROM_HANDLE(fd4vk_descriptor_set, set, w->dstSet);
       uint32_t binding = w->dstBinding, elem = w->dstArrayElement;
+
+      /* Inline uniform blocks: dstArrayElement and descriptorCount are a
+       * byte offset and size in the block */
+      if (w->descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+         const VkWriteDescriptorSetInlineUniformBlock *iub =
+            vk_find_struct_const(w->pNext, WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK);
+         const struct fd4vk_set_binding *sb = &set->layout->bindings[binding];
+         if (iub && set->inline_map)
+            memcpy(set->inline_map + sb->inline_offset + elem, iub->pData,
+                   w->descriptorCount);
+         continue;
+      }
 
       for (uint32_t j = 0; j < w->descriptorCount; j++) {
          /* Overflow into the following bindings, as the spec allows */
@@ -399,6 +455,20 @@ fd4vk_UpdateDescriptorSets(VkDevice _device, uint32_t writeCount,
 
    for (uint32_t i = 0; i < copyCount; i++) {
       const VkCopyDescriptorSet *c = &pCopies[i];
+      {
+         VK_FROM_HANDLE(fd4vk_descriptor_set, src, c->srcSet);
+         VK_FROM_HANDLE(fd4vk_descriptor_set, dst, c->dstSet);
+         const struct fd4vk_set_binding *ss = &src->layout->bindings[c->srcBinding];
+         const struct fd4vk_set_binding *ds = &dst->layout->bindings[c->dstBinding];
+         if (ss->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+            /* byte offsets and size */
+            if (src->inline_map && dst->inline_map)
+               memcpy(dst->inline_map + ds->inline_offset + c->dstArrayElement,
+                      src->inline_map + ss->inline_offset + c->srcArrayElement,
+                      c->descriptorCount);
+            continue;
+         }
+      }
       VK_FROM_HANDLE(fd4vk_descriptor_set, src, c->srcSet);
       VK_FROM_HANDLE(fd4vk_descriptor_set, dst, c->dstSet);
       uint32_t s = src->layout->bindings[c->srcBinding].first +
@@ -420,6 +490,26 @@ fd4vk_UpdateDescriptorSetWithTemplate(VkDevice _device,
 
    for (uint32_t i = 0; i < templ->entry_count; i++) {
       const struct vk_descriptor_template_entry *e = &templ->entries[i];
+
+      if (e->type == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK) {
+         /* array_element and array_count are a byte offset and size */
+         const VkWriteDescriptorSetInlineUniformBlock iub = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET_INLINE_UNIFORM_BLOCK,
+            .dataSize = e->array_count,
+            .pData = (const char *)pData + e->offset,
+         };
+         const VkWriteDescriptorSet w = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .pNext = &iub,
+            .dstSet = descriptorSet,
+            .dstBinding = e->binding,
+            .dstArrayElement = e->array_element,
+            .descriptorCount = e->array_count,
+            .descriptorType = e->type,
+         };
+         fd4vk_UpdateDescriptorSets(_device, 1, &w, 0, NULL);
+         continue;
+      }
 
       for (uint32_t j = 0; j < e->array_count; j++) {
          const void *p = (const char *)pData + e->offset + j * e->stride;
