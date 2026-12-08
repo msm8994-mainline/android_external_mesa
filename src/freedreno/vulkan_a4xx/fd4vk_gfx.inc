@@ -3313,6 +3313,12 @@ fd4vk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t count,
    if (!g->has_stencil)
       zs &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
 
+   /* An active occlusion query does not count the clear's samples: its
+    * counting stops here and goes on after the clear */
+   const bool occ_pause = g->active_occ.active && g->occ_count < ARRAY_SIZE(g->occ);
+   if (occ_pause)
+      occlusion_pass_end(cmd, false);
+
    uint32_t fb_w = g->area.offset.x + g->area.extent.width;
    uint32_t fb_h = g->area.offset.y + g->area.extent.height;
    for (uint32_t r = 0; r < rectCount; r++) {
@@ -3335,6 +3341,9 @@ fd4vk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t count,
       emit_gmem_clear(cmd, ring, fb_w, fb_h, cr->rect, cmask, colors, zs,
                       depth, stencil);
    }
+
+   if (occ_pause)
+      occlusion_pass_start(cmd, g->active_occ.bo, g->active_occ.offset);
 }
 
 /* Blits and resolves */
