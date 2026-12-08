@@ -2092,6 +2092,33 @@ fd4vk_cmd_occlusion_end(struct fd4vk_cmd_buffer *cmd, struct fd_bo *bo,
 
 /* Render passes */
 
+/* End the pass with its attachments stored and go on in a new one that
+ * loads them: input attachments, read from memory, then see what the pass
+ * rendered before (self-dependencies of a subpass). Resolves wait for the
+ * second part. */
+void
+fd4vk_cmd_split_pass(struct fd4vk_cmd_buffer *cmd)
+{
+   struct fd4vk_gfx_state *g = &cmd->gfx_state;
+
+   if (!g->rendering)
+      return;
+
+   VkRenderingInfo info = g->info;
+   for (unsigned i = 0; i < g->color_count; i++) {
+      g->color[i].store = VK_ATTACHMENT_STORE_OP_STORE;
+      g->color[i].resolve = NULL;
+   }
+   if (g->zs.view) {
+      g->zs.store = g->stencil_store = VK_ATTACHMENT_STORE_OP_STORE;
+      g->zs.resolve = NULL;
+   }
+   fd4vk_CmdEndRendering(fd4vk_cmd_buffer_to_handle(cmd));
+
+   info.flags |= VK_RENDERING_RESUMING_BIT;
+   fd4vk_CmdBeginRendering(fd4vk_cmd_buffer_to_handle(cmd), &info);
+}
+
 struct fd4vk_gmem {
    uint32_t bin_w, bin_h, nbins_x, nbins_y;
    uint32_t minx, miny, width, height;
@@ -2234,6 +2261,26 @@ fd4vk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 {
    VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
    struct fd4vk_gfx_state *g = &cmd->gfx_state;
+
+   /* Kept for fd4vk_cmd_split_pass() */
+   g->info = *pRenderingInfo;
+   g->info.pNext = NULL;
+   g->info.colorAttachmentCount = MIN2(pRenderingInfo->colorAttachmentCount, FD4VK_MAX_RTS);
+   for (unsigned i = 0; i < g->info.colorAttachmentCount; i++) {
+      g->info_color[i] = pRenderingInfo->pColorAttachments[i];
+      g->info_color[i].pNext = NULL;
+   }
+   g->info.pColorAttachments = g->info_color;
+   if (pRenderingInfo->pDepthAttachment) {
+      g->info_depth = *pRenderingInfo->pDepthAttachment;
+      g->info_depth.pNext = NULL;
+      g->info.pDepthAttachment = &g->info_depth;
+   }
+   if (pRenderingInfo->pStencilAttachment) {
+      g->info_stencil = *pRenderingInfo->pStencilAttachment;
+      g->info_stencil.pNext = NULL;
+      g->info.pStencilAttachment = &g->info_stencil;
+   }
 
    g->area = pRenderingInfo->renderArea;
    g->view_mask = pRenderingInfo->viewMask;

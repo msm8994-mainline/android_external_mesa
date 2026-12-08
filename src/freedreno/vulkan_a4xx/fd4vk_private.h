@@ -312,6 +312,9 @@ struct fd4vk_gfx_state {
 
    /* Render pass */
    bool rendering;
+   /* Its vkCmdBeginRendering parameters, to split it in two */
+   VkRenderingInfo info;
+   VkRenderingAttachmentInfo info_color[FD4VK_MAX_RTS], info_depth, info_stencil;
    uint32_t view_mask;
    uint32_t layer_count;
    /* Multiview: the view index of the tile being rendered, in memory, for
@@ -447,6 +450,7 @@ void fd4vk_image_view_init(struct fd4vk_image_view *view,
 
 void fd4vk_cmd_occlusion_begin(struct fd4vk_cmd_buffer *cmd, struct fd_bo *bo,
                                uint32_t offset);
+void fd4vk_cmd_split_pass(struct fd4vk_cmd_buffer *cmd);
 void fd4vk_cmd_occlusion_end(struct fd4vk_cmd_buffer *cmd, struct fd_bo *bo,
                              uint32_t offset);
 void fd4vk_meta_query_resolve(struct fd4vk_cmd_buffer *cmd, struct fd_bo *src,

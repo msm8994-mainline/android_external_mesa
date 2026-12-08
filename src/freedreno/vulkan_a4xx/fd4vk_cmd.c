@@ -328,6 +328,19 @@ fd4vk_CmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                           const VkDependencyInfo *pDependencyInfo)
 {
    VK_FROM_HANDLE(fd4vk_cmd_buffer, cmd, commandBuffer);
+
+   /* In a pass, input attachments (read from memory) must see what the
+    * pass rendered so far: the pass goes on in a new one */
+   if (cmd->gfx_state.rendering) {
+      VkAccessFlags2 dst = 0;
+      for (uint32_t i = 0; i < pDependencyInfo->memoryBarrierCount; i++)
+         dst |= pDependencyInfo->pMemoryBarriers[i].dstAccessMask;
+      for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; i++)
+         dst |= pDependencyInfo->pImageMemoryBarriers[i].dstAccessMask;
+      if (dst & VK_ACCESS_2_INPUT_ATTACHMENT_READ_BIT)
+         fd4vk_cmd_split_pass(cmd);
+   }
+
    struct fd_ringbuffer *ring = fd4vk_cs_reserve(cmd, 10);
 
    /* Drain, write back the caches and drop stale UCHE lines */
