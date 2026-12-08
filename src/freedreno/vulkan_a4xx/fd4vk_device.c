@@ -400,6 +400,14 @@ fd4vk_get_properties(struct fd4vk_physical_device *pdev,
       .maxDescriptorSetInlineUniformBlocks = 4,
       .maxDescriptorSetUpdateAfterBindInlineUniformBlocks = 4,
       .maxInlineUniformTotalSize = 1024,
+      /* texel buffers: any 64-byte aligned offset (the texture base
+       * alignment), not single texels */
+      .storageTexelBufferOffsetAlignmentBytes = 64,
+      .storageTexelBufferOffsetSingleTexelAlignment = false,
+      .uniformTexelBufferOffsetAlignmentBytes = 64,
+      .uniformTexelBufferOffsetSingleTexelAlignment = false,
+      /* VkPhysicalDeviceShaderIntegerDotProductProperties: none accelerated
+       * (all false, the zero initialisation) */
 
       /* Vulkan 1.2 */
       .driverID = VK_DRIVER_ID_MESA_TURNIP,

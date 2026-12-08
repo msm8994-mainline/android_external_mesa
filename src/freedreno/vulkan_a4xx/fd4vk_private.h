@@ -36,7 +36,7 @@
 
 #include "fd4vk_entrypoints.h"
 
-#define FD4VK_API_VERSION VK_MAKE_VERSION(1, 2, VK_HEADER_VERSION)
+#define FD4VK_API_VERSION VK_MAKE_VERSION(1, 3, VK_HEADER_VERSION)
 
 /* Size of each command stream chunk of a command buffer */
 #define FD4VK_CS_CHUNK (64 * 1024)
