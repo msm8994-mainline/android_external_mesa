@@ -2447,7 +2447,7 @@ static struct fd4vk_rows
 image_rows(const struct fd4vk_image *image, const VkImageSubresourceLayers *sub,
            VkOffset3D offset, VkExtent3D extent, uint32_t *layers)
 {
-   const uint32_t plane = fd4vk_aspect_plane(sub->aspectMask);
+   const uint32_t plane = fd4vk_image_aspect_plane(image, sub->aspectMask);
    const struct fdl_layout *l = fd4vk_image_plane_layout(image, plane);
    enum pipe_format format = l->format;
    uint32_t bw = util_format_get_blockwidth(format);
@@ -2475,7 +2475,7 @@ buffer_image_copy(struct fd4vk_cmd_buffer *cmd, struct fd4vk_buffer *buffer,
                   bool to_image)
 {
    const struct fdl_layout *l = fd4vk_image_plane_layout(
-      image, fd4vk_aspect_plane(r->imageSubresource.aspectMask));
+      image, fd4vk_image_aspect_plane(image, r->imageSubresource.aspectMask));
    enum pipe_format format = l->format;
    uint32_t bw = util_format_get_blockwidth(format);
    uint32_t bh = util_format_get_blockheight(format);
@@ -2564,10 +2564,25 @@ fd4vk_CmdCopyImage2(VkCommandBuffer commandBuffer,
 
    for (uint32_t i = 0; i < pInfo->regionCount; i++) {
       const VkImageCopy2 *r = &pInfo->pRegions[i];
+      /* Separate stencil: depth and stencil are copies of their planes */
+      if (src->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT &&
+          r->srcSubresource.aspectMask ==
+             (VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT)) {
+         VkImageCopy2 split[2] = { *r, *r };
+         split[0].srcSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+         split[0].dstSubresource.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT;
+         split[1].srcSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+         split[1].dstSubresource.aspectMask = VK_IMAGE_ASPECT_STENCIL_BIT;
+         VkCopyImageInfo2 info = *pInfo;
+         info.regionCount = 2;
+         info.pRegions = split;
+         fd4vk_CmdCopyImage2(commandBuffer, &info);
+         continue;
+      }
       const struct fdl_layout *sl = fd4vk_image_plane_layout(
-         src, fd4vk_aspect_plane(r->srcSubresource.aspectMask));
+         src, fd4vk_image_aspect_plane(src, r->srcSubresource.aspectMask));
       const struct fdl_layout *dl_ = fd4vk_image_plane_layout(
-         dst, fd4vk_aspect_plane(r->dstSubresource.aspectMask));
+         dst, fd4vk_image_aspect_plane(dst, r->dstSubresource.aspectMask));
       enum pipe_format sfmt = sl->format;
       enum pipe_format dfmt = dl_->format;
       VkExtent3D extent = vk_image_sanitize_extent(&src->vk, r->extent);
@@ -2613,11 +2628,12 @@ fd4vk_CmdCopyImage2(VkCommandBuffer commandBuffer,
 }
 
 static void
-clear_subresources(struct fd4vk_cmd_buffer *cmd, struct fd4vk_image *image,
-                   const VkImageSubresourceRange *range, uint32_t cpp,
-                   const uint32_t pattern[4], const uint32_t mask[4])
+clear_plane(struct fd4vk_cmd_buffer *cmd, struct fd4vk_image *image,
+            uint32_t plane, const VkImageSubresourceRange *range, uint32_t cpp,
+            const uint32_t pattern[4], const uint32_t mask[4])
 {
-   enum pipe_format format = image->layout.format;
+   const struct fdl_layout *l = fd4vk_image_plane_layout(image, plane);
+   enum pipe_format format = l->format;
    uint32_t levels = vk_image_subresource_level_count(&image->vk, range);
 
    for (uint32_t i = 0; i < levels; i++) {
@@ -2625,11 +2641,11 @@ clear_subresources(struct fd4vk_cmd_buffer *cmd, struct fd4vk_image *image,
       VkExtent3D ext = vk_image_mip_level_extent(&image->vk, level);
       bool is_3d = image->vk.image_type == VK_IMAGE_TYPE_3D;
       struct fd4vk_rows rows = {
-         .bo = image->mem->bo,
-         .offset = fd4vk_image_offset(image, level,
-                                      is_3d ? 0 : range->baseArrayLayer),
-         .pitch = fdl_pitch(&image->layout, level),
-         .layer_size = fdl_layer_stride(&image->layout, level),
+         .bo = image->plane_mem[plane]->bo,
+         .offset = fd4vk_image_plane_offset(image, plane, level,
+                                            is_3d ? 0 : range->baseArrayLayer),
+         .pitch = fdl_pitch(l, level),
+         .layer_size = fdl_layer_stride(l, level),
       };
       uint32_t layers = is_3d ? ext.depth
                               : vk_image_subresource_layer_count(&image->vk,
@@ -2637,10 +2653,18 @@ clear_subresources(struct fd4vk_cmd_buffer *cmd, struct fd4vk_image *image,
       /* cpp: the pattern's size; multisampled pixels repeat it per sample */
       meta_fill_rows(cmd, &rows,
                      DIV_ROUND_UP(ext.width, util_format_get_blockwidth(format)) *
-                        image->layout.cpp,
+                        l->cpp,
                      DIV_ROUND_UP(ext.height, util_format_get_blockheight(format)),
                      layers, cpp, pattern, mask);
    }
+}
+
+static void
+clear_subresources(struct fd4vk_cmd_buffer *cmd, struct fd4vk_image *image,
+                   const VkImageSubresourceRange *range, uint32_t cpp,
+                   const uint32_t pattern[4], const uint32_t mask[4])
+{
+   clear_plane(cmd, image, 0, range, cpp, pattern, mask);
 }
 
 VKAPI_ATTR void VKAPI_CALL
@@ -2676,7 +2700,19 @@ fd4vk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage _image,
       uint32_t pattern[4] = { 0 }, mask[4] = { 0 };
       VkImageAspectFlags aspects = pRanges[i].aspectMask;
 
-      if (format == PIPE_FORMAT_Z16_UNORM) {
+      if (image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT) {
+         /* Separate stencil: each aspect a fill of its plane */
+         const uint32_t all[4] = { ~0u, ~0u, ~0u, ~0u };
+         if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
+            pattern[0] = fui(value->depth);
+            clear_plane(cmd, image, 0, &pRanges[i], 4, pattern, all);
+         }
+         if (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
+            pattern[0] = value->stencil & 0xff;
+            clear_plane(cmd, image, 1, &pRanges[i], 1, pattern, all);
+         }
+         continue;
+      } else if (format == PIPE_FORMAT_Z16_UNORM) {
          util_format_pack_z_float(format, pattern, &value->depth, 1);
          mask[0] = 0xffff;
       } else if (format == PIPE_FORMAT_Z32_FLOAT) {

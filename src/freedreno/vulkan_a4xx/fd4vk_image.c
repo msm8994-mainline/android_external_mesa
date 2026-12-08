@@ -35,6 +35,13 @@ fd4vk_pipe_format(VkFormat vk_format, VkImageAspectFlags aspect)
       if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT)
          return PIPE_FORMAT_Z24X8_UNORM;
       return format;
+   case PIPE_FORMAT_Z32_FLOAT_S8X24_UINT:
+      /* Separate planes: Z32_FLOAT, then S8 */
+      if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT)
+         return PIPE_FORMAT_S8_UINT;
+      if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT)
+         return PIPE_FORMAT_Z32_FLOAT;
+      return format;
    default:
       return format;
    }
@@ -210,7 +217,8 @@ fd4vk_image_features(VkFormat vk_format)
        format != PIPE_FORMAT_Z16_UNORM &&
        format != PIPE_FORMAT_Z24_UNORM_S8_UINT &&
        format != PIPE_FORMAT_Z24X8_UNORM &&
-       format != PIPE_FORMAT_Z32_FLOAT)
+       format != PIPE_FORMAT_Z32_FLOAT &&
+       format != PIPE_FORMAT_Z32_FLOAT_S8X24_UINT)
       return 0;
    if (desc->layout == UTIL_FORMAT_LAYOUT_PLANAR2 ||
        desc->layout == UTIL_FORMAT_LAYOUT_PLANAR3)
@@ -495,12 +503,15 @@ fd4vk_image_layout(struct fd4vk_image *image)
 {
    const VkFormat format = image->vk.format;
 
-   image->plane_count = vk_format_get_plane_count(format);
+   const bool sep_stencil = format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+
+   image->plane_count = sep_stencil ? 2 : vk_format_get_plane_count(format);
    image->size = 0;
    for (uint32_t p = 0; p < image->plane_count; p++) {
       struct fdl_layout *l = p ? &image->plane_layout[p - 1] : &image->layout;
       VkFormat plane_format =
-         image->plane_count > 1 ? vk_format_get_plane_format(format, p) : format;
+         sep_stencil ? (p ? VK_FORMAT_S8_UINT : VK_FORMAT_D32_SFLOAT)
+         : image->plane_count > 1 ? vk_format_get_plane_format(format, p) : format;
       fd4vk_plane_layout(image, l, plane_format,
                          vk_format_get_plane_width(format, p, image->vk.extent.width),
                          vk_format_get_plane_height(format, p, image->vk.extent.height));
@@ -747,7 +758,7 @@ fd4vk_GetImageSubresourceLayout2KHR(VkDevice _device, VkImage _image,
 {
    VK_FROM_HANDLE(fd4vk_image, image, _image);
    const VkImageSubresource *sub = &pSubresource->imageSubresource;
-   uint32_t plane = fd4vk_aspect_plane(sub->aspectMask);
+   uint32_t plane = fd4vk_image_aspect_plane(image, sub->aspectMask);
    const struct fdl_layout *l = fd4vk_image_plane_layout(image, plane);
    uint32_t level = sub->mipLevel;
 
@@ -875,6 +886,7 @@ view_init_plane(struct fd4vk_image_view *view, struct fd4vk_image *image,
    view->layers = layers;
    view->offset = fd4vk_image_plane_offset(image, plane, lvl, base_layer);
    view->bo = image->plane_mem[plane] ? image->plane_mem[plane]->bo : NULL;
+   view->layout_plane = plane;
    view->plane_count = 1;
 
    enum pipe_format tex_format = fd4vk_sample_format(format);
@@ -1023,7 +1035,8 @@ fd4vk_image_view_init(struct fd4vk_image_view *view, struct fd4vk_image *image,
 
    /* One plane (single-plane formats, or views of one plane) */
    if (image->plane_count == 1 || util_bitcount(planes) <= 1) {
-      view_init_plane(view, image, fd4vk_aspect_plane(aspects), view_type,
+      view_init_plane(view, image, fd4vk_image_aspect_plane(image, aspects),
+                      view_type,
                       vk_format, aspects, base_level, levels, base_layer,
                       layers, swizzle);
       return;

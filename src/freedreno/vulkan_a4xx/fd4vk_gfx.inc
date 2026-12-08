@@ -1343,12 +1343,12 @@ emit_draw_state(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
 
    OUT_PKT0(ring, REG_A4XX_GRAS_SU_POLY_OFFSET_SCALE, 3);
    OUT_RING(ring, A4XX_GRAS_SU_POLY_OFFSET_SCALE(dyn->rs.depth_bias.slope_factor));
-   /* The offset wraps around past 2^bits units of the depth buffer instead
-    * of saturating: limit it to half the depth range, still enough to push
-    * any depth past 0 or 1 for the clamp */
-   uint32_t bias_bits = MIN2(depth_bits(g->has_depth ? g->zs.format
-                                                     : PIPE_FORMAT_NONE), 24);
-   float bias_max = (float)(1u << (bias_bits - 1));
+   /* The offset wraps around past 2^bits units of a unorm depth buffer
+    * instead of saturating: limit it to half the depth range, still enough
+    * to push any depth past 0 or 1 for the clamp */
+   uint32_t zbits = depth_bits(g->has_depth ? g->zs.format : PIPE_FORMAT_NONE);
+   uint32_t bias_bits = MIN2(zbits, 24);
+   float bias_max = zbits == 32 ? 1e30f : (float)(1u << (bias_bits - 1));
    OUT_RING(ring, A4XX_GRAS_SU_POLY_OFFSET_OFFSET(
                      CLAMP(dyn->rs.depth_bias.constant_factor * 2.0f *
                               /* D16 kept as Z24X8: in units of 2^-16 */
@@ -1432,7 +1432,10 @@ emit_draw_state(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
    float zmax = MAX2(vpt->minDepth, vpt->maxDepth);
    uint32_t bits = depth_bits(g->has_depth ? g->zs.format : PIPE_FORMAT_NONE);
    OUT_PKT0(ring, REG_A4XX_RB_VPORT_Z_CLAMP(0), 2);
-   if (bits == 16) {
+   if (bits == 32) {
+      OUT_RING(ring, fui(zmin));
+      OUT_RING(ring, fui(zmax));
+   } else if (bits == 16) {
       OUT_RING(ring, (uint32_t)(zmin * 0xffff));
       OUT_RING(ring, (uint32_t)(zmax * 0xffff));
    } else {
@@ -2170,6 +2173,10 @@ layout_gmem(struct fd4vk_cmd_buffer *cmd, struct fd4vk_gmem *gmem,
       g->zs.gmem_base = align(total, gmem_align);
       total = g->zs.gmem_base + (g->zs.cpp << g->msaa) * bin_w * bin_h;
    }
+   if (g->sep.view) {
+      g->sep.gmem_base = align(total, gmem_align);
+      total = g->sep.gmem_base + (g->sep.cpp << g->msaa) * bin_w * bin_h;
+   }
    return total <= cmd->device->pdev->gmem_size;
 }
 
@@ -2276,6 +2283,28 @@ fill_attachment(struct fd4vk_attachment *att, const VkRenderingAttachmentInfo *i
       att->resolve = fd4vk_image_view_from_handle(info->resolveImageView);
 }
 
+/* A view of one aspect of a depth/stencil attachment, as its plane */
+static void
+zs_plane_view(struct fd4vk_image_view *v, const struct fd4vk_image_view *iv,
+              VkFormat format, VkImageAspectFlags aspect)
+{
+   const VkComponentMapping identity = { 0 };
+
+   memset(v, 0, sizeof(*v));
+   fd4vk_image_view_init(v, iv->image, VK_IMAGE_VIEW_TYPE_2D_ARRAY, format,
+                         aspect, iv->vk.base_mip_level, 1,
+                         iv->vk.base_array_layer, iv->vk.layer_count, &identity);
+   v->vk.format = format;
+   v->vk.view_format = format;
+   v->vk.aspects = aspect;
+   v->vk.base_mip_level = iv->vk.base_mip_level;
+   v->vk.level_count = 1;
+   v->vk.base_array_layer = iv->vk.base_array_layer;
+   v->vk.layer_count = iv->vk.layer_count;
+   v->vk.extent = iv->vk.extent;
+   v->image = iv->image;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 fd4vk_CmdBeginRendering(VkCommandBuffer commandBuffer,
                         const VkRenderingInfo *pRenderingInfo)
@@ -2332,6 +2361,27 @@ fd4vk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    g->has_depth = d != NULL;
    g->has_stencil = s != NULL;
 
+   /* Separate stencil: depth as Z32_FLOAT, stencil in a GMEM buffer of its
+    * own when the pass has it */
+   memset(&g->sep, 0, sizeof(g->sep));
+   const bool sep = g->zs.view &&
+                    g->zs.view->image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
+   if (sep) {
+      struct fd4vk_image_view *uv = g->zs.view;
+      zs_plane_view(&g->zs_plane_view, uv, VK_FORMAT_D32_SFLOAT,
+                    VK_IMAGE_ASPECT_DEPTH_BIT);
+      g->zs.view = &g->zs_plane_view;
+      g->zs.format = PIPE_FORMAT_Z32_FLOAT;
+      g->zs.cpp = 4;
+      if (s) {
+         zs_plane_view(&g->sep_view, uv, VK_FORMAT_S8_UINT,
+                       VK_IMAGE_ASPECT_STENCIL_BIT);
+         g->sep.view = &g->sep_view;
+         g->sep.format = PIPE_FORMAT_S8_UINT;
+         g->sep.cpp = 1;
+      }
+   }
+
    /* Depth/stencil resolves (SAMPLE_ZERO): the aspects that resolve, as
     * components of the raw color format the resolve copies through */
    g->zs_resolve_comps = 0;
@@ -2356,6 +2406,15 @@ fd4vk_CmdBeginRendering(VkCommandBuffer commandBuffer,
       if (!d) {
          g->zs.store = VK_ATTACHMENT_STORE_OP_STORE;
       }
+   } else if (sep) {
+      if (!d)
+         g->zs.load = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      if (!d)
+         g->zs.store = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      g->stencil_load = s ? s->loadOp : VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+      g->stencil_store = s ? s->storeOp : VK_ATTACHMENT_STORE_OP_DONT_CARE;
+      if (s)
+         g->zs.clear.depthStencil.stencil = s->clearValue.depthStencil.stencil;
    } else {
       g->stencil_load = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
       g->stencil_store = VK_ATTACHMENT_STORE_OP_DONT_CARE;
@@ -2602,6 +2661,28 @@ emit_gmem_clear(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
              (zs & VK_IMAGE_ASPECT_DEPTH_BIT) ? depth : 0.0f);
 }
 
+/* Multisampled separate stencil: GMEM loads and stores of its 8-bit
+ * samples go wrong (and break the pass's depth), so they run with GMEM set
+ * up single-sampled on the buffer's 4 bytes per pixel; off: to single-
+ * sampled, else back to the pass's samples */
+static void
+emit_sep_msaa(struct fd_ringbuffer *ring, uint32_t msaa,
+              enum a3xx_render_mode mode, bool off)
+{
+   if (!msaa)
+      return;
+   uint32_t m = off ? 0 : msaa;
+   OUT_PKT3(ring, CP_WAIT_FOR_IDLE, 1);
+   OUT_RING(ring, 0);
+   OUT_PKT0(ring, REG_A4XX_GRAS_SC_CONTROL, 1);
+   OUT_RING(ring, A4XX_GRAS_SC_CONTROL_RENDER_MODE(mode) | GRAS_SC_MSAA(m) |
+                     A4XX_GRAS_SC_CONTROL_RASTER_MODE(1));
+   OUT_PKT0(ring, REG_A4XX_RB_MSAA_CONTROL, 1);
+   OUT_RING(ring, m ? (m << 14) : A4XX_RB_MSAA_CONTROL_DISABLE);
+   OUT_PKT0(ring, 0x2382, 1);
+   OUT_RING(ring, m);
+}
+
 /* Load an attachment from memory into GMEM for the tile, as
  * emit_mem2gmem_surf(): texel fetches of the attachment written as color */
 static void
@@ -2614,7 +2695,15 @@ emit_gmem_restore(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
    enum pipe_format tex_format = format;
    unsigned kind = 0;
 
-   if (util_format_is_depth_or_stencil(format)) {
+   /* Multisampled S8: one RGBA8 texel (4 sample bytes) per pixel, GMEM set
+    * up single-sampled (see emit_sep_msaa()) */
+   const bool s8_ms = format == PIPE_FORMAT_S8_UINT && iv->image->vk.samples > 1;
+   uint32_t msaa = s8_ms ? 0 : cmd->gfx_state.msaa;
+   if (s8_ms) {
+      format = tex_format = PIPE_FORMAT_R8G8B8A8_UNORM;
+   } else if (format == PIPE_FORMAT_S8_UINT) {
+      tex_format = PIPE_FORMAT_R8_UNORM;
+   } else if (util_format_is_depth_or_stencil(format)) {
       tex_format = format == PIPE_FORMAT_Z16_UNORM ? PIPE_FORMAT_R8G8_UNORM
                                                    : PIPE_FORMAT_R8G8B8A8_UNORM;
    } else {
@@ -2628,15 +2717,17 @@ emit_gmem_restore(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
       fd4vk_pipeline_from_handle(cmd->device->restore_pipeline[kind]);
    struct fd4vk_attachment one = *att;
    one.format = format;
+   if (s8_ms)
+      one.cpp = 4;
    struct fd4vk_mrt mrt = { .format = util_format_is_depth_or_stencil(format)
                                          ? tex_format : format };
 
-   emit_gmem_mrts(ring, &one, 1, bin_w, false, cmd->gfx_state.msaa);
-   emit_program(ring, pipeline->vs, pipeline->fs, 1, &mrt, false, cmd->gfx_state.msaa, false);
+   emit_gmem_mrts(ring, &one, 1, bin_w, false, msaa);
+   emit_program(ring, pipeline->vs, pipeline->fs, 1, &mrt, false, msaa, false);
    emit_internal_state(ring, fb_w, fb_h, 0xf, 0xf);
 
    /* The attachment as a 2D texture */
-   const struct fdl_layout *l = &iv->image->layout;
+   const struct fdl_layout *l = fd4vk_image_plane_layout(iv->image, iv->layout_plane);
    uint32_t lvl = iv->vk.base_mip_level;
    struct fd4vk_image_view tex = *iv;
    tex.astc_srgb = false;
@@ -2644,7 +2735,7 @@ emit_gmem_restore(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
                 A4XX_TEX_CONST_0_TYPE(A4XX_TEX_2D) |
                 fd4_tex_swiz(tex_format, PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y,
                              PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W);
-   const uint32_t samples = iv->image->vk.samples;
+   const uint32_t samples = s8_ms ? 1 : iv->image->vk.samples;
    tex.tex[1] = A4XX_TEX_CONST_1_WIDTH(u_minify(iv->image->vk.extent.width, lvl) *
                                        samples) |
                 A4XX_TEX_CONST_1_HEIGHT(u_minify(iv->image->vk.extent.height, lvl));
@@ -2696,11 +2787,20 @@ emit_gmem_resolve(struct fd_ringbuffer *ring, const struct fd4vk_attachment *att
       format = vk_format_to_pipe_format(iv->vk.format);
    if (!util_format_is_depth_or_stencil(format))
       format = util_format_linear(format);
+   else if (format == PIPE_FORMAT_S8_UINT)
+      format = PIPE_FORMAT_R8_UNORM;
    else
       format = format == PIPE_FORMAT_Z16_UNORM ? PIPE_FORMAT_R8G8_UNORM
                                                : PIPE_FORMAT_R8G8B8A8_UNORM;
+   const struct fdl_layout *l = fd4vk_image_plane_layout(iv->image, iv->layout_plane);
 
    bool resolve = msaa && iv->image->vk.samples == 1;
+   /* Multisampled S8 is copied as one RGBA8 texel per pixel (its 4 sample
+    * bytes), with GMEM set up single-sampled (see emit_sep_msaa()) */
+   if (att->format == PIPE_FORMAT_S8_UINT && iv->image->vk.samples > 1) {
+      format = PIPE_FORMAT_R8G8B8A8_UNORM;
+      msaa = 0;
+   }
 
    OUT_PKT0(ring, REG_A4XX_RB_COPY_CONTROL, 4);
    /* bits 0-1: GMEM samples, bit 6: resolve to fewer samples (blob
@@ -2708,8 +2808,8 @@ emit_gmem_resolve(struct fd_ringbuffer *ring, const struct fd4vk_attachment *att
    OUT_RING(ring, msaa | COND(resolve, 0x40) |
                      A4XX_RB_COPY_CONTROL_MODE(RB_COPY_RESOLVE) |
                      A4XX_RB_COPY_CONTROL_GMEM_BASE(att->gmem_base));
-   OUT_RELOC(ring, iv->image->mem->bo, iv->offset, 0, 0);
-   OUT_RING(ring, A4XX_RB_COPY_DEST_PITCH_PITCH(fdl_pitch(&iv->image->layout, lvl)));
+   OUT_RELOC(ring, iv->image->plane_mem[iv->layout_plane]->bo, iv->offset, 0, 0);
+   OUT_RING(ring, A4XX_RB_COPY_DEST_PITCH_PITCH(fdl_pitch(l, lvl)));
    OUT_RING(ring, A4XX_RB_COPY_DEST_INFO_TILE(TILE4_LINEAR) |
                      A4XX_RB_COPY_DEST_INFO_FORMAT(fd4_pipe2color(format)) |
                      A4XX_RB_COPY_DEST_INFO_COMPONENT_ENABLE(0xf) |
@@ -2741,8 +2841,14 @@ emit_tile_depth(struct fd_ringbuffer *ring, const struct fd4vk_gfx_state *g,
       OUT_RING(ring, 0);
    }
    OUT_PKT0(ring, REG_A4XX_RB_STENCIL_INFO, 2);
-   OUT_RING(ring, 0);
-   OUT_RING(ring, 0);
+   if (g->zs.view && g->sep.view) {
+      OUT_RING(ring, A4XX_RB_STENCIL_INFO_SEPARATE_STENCIL |
+                        A4XX_RB_STENCIL_INFO_STENCIL_BASE(g->sep.gmem_base));
+      OUT_RING(ring, A4XX_RB_STENCIL_PITCH(g->sep.cpp * bin_w * (1 << g->msaa)));
+   } else {
+      OUT_RING(ring, 0);
+      OUT_RING(ring, 0);
+   }
    OUT_PKT0(ring, REG_A4XX_GRAS_DEPTH_CONTROL, 1);
    OUT_RING(ring, A4XX_GRAS_DEPTH_CONTROL_FORMAT(
                      g->zs.view ? fd4_pipe2depth(g->zs.format) : DEPTH4_NONE));
@@ -2857,8 +2963,9 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
    struct fd4vk_image_view *sres_ms[FD4VK_MAX_RTS], *sres_dst[FD4VK_MAX_RTS];
    unsigned sres_count = 0;
    VkRect2D sres_area = g->area;
-   struct fd4vk_image_view zres_ms, zres_dst;
+   struct fd4vk_image_view zres_ms, zres_dst, sres_s_ms, sres_s_dst;
    uint32_t zres_comps = 0;
+   bool sres_s = false;
 
    if (!g->rendering)
       return;
@@ -2924,6 +3031,15 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
          raw_zs_view(&zres_ms, g->zs.view);
          raw_zs_view(&zres_dst, g->zs.resolve);
          zres_comps = g->zs_resolve_comps;
+      }
+      if (g->sep.view && g->info.pStencilAttachment &&
+          g->info.pStencilAttachment->resolveMode != VK_RESOLVE_MODE_NONE) {
+         /* Separate stencil: sample 0 of the S8 plane, as R8_UINT */
+         zs_plane_view(&sres_s_ms, g->sep.view, VK_FORMAT_R8_UINT,
+                       VK_IMAGE_ASPECT_STENCIL_BIT);
+         zs_plane_view(&sres_s_dst, g->zs.resolve, VK_FORMAT_R8_UINT,
+                       VK_IMAGE_ASPECT_STENCIL_BIT);
+         sres_s = true;
       }
       g->zs.store = g->stencil_store = VK_ATTACHMENT_STORE_OP_STORE;
       g->zs.resolve = NULL;
@@ -3074,6 +3190,7 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
          load_clear |= g->color[i].view && g->color[i].load == VK_ATTACHMENT_LOAD_OP_CLEAR;
       load_clear |= g->zs.view && (g->zs.load == VK_ATTACHMENT_LOAD_OP_CLEAR ||
                                    g->stencil_load == VK_ATTACHMENT_LOAD_OP_CLEAR);
+      load_clear |= g->sep.view && g->stencil_load == VK_ATTACHMENT_LOAD_OP_CLEAR;
       for (uint32_t l = 1; l < MIN2(g->layer_count, 32); l++) {
          bool used = load_clear;
          util_dynarray_foreach(&g->layer_clears, struct fd4vk_layer_clear, lc)
@@ -3096,11 +3213,12 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
       memset(map, 0, samples_stride * ntiles);
    }
 
-   struct fd4vk_image_view *orig_views[FD4VK_MAX_RTS + 1];
-   struct fd4vk_image_view layer_views[FD4VK_MAX_RTS + 1];
+   struct fd4vk_image_view *orig_views[FD4VK_MAX_RTS + 2];
+   struct fd4vk_image_view layer_views[FD4VK_MAX_RTS + 2];
    for (unsigned i = 0; i < g->color_count; i++)
       orig_views[i] = g->color[i].view;
    orig_views[FD4VK_MAX_RTS] = g->zs.view;
+   orig_views[FD4VK_MAX_RTS + 1] = g->sep.view;
    uint32_t view_idx = 0;
 
    VkClearColorValue colors[FD4VK_MAX_RTS];
@@ -3115,7 +3233,7 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
    if (g->zs.view) {
       bool combined = g->zs.format == PIPE_FORMAT_Z24_UNORM_S8_UINT;
       bool d_clear = g->has_depth && g->zs.load == VK_ATTACHMENT_LOAD_OP_CLEAR;
-      bool s_clear = combined && g->has_stencil &&
+      bool s_clear = (combined || g->sep.view) && g->has_stencil &&
                      g->stencil_load == VK_ATTACHMENT_LOAD_OP_CLEAR;
       if (d_clear)
          zs_clear |= VK_IMAGE_ASPECT_DEPTH_BIT;
@@ -3127,19 +3245,25 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
                     g->has_stencil);
    }
    bool zs_store = g->zs.view && (g->zs.store == VK_ATTACHMENT_STORE_OP_STORE ||
-                                  g->stencil_store == VK_ATTACHMENT_STORE_OP_STORE);
+                                  (!g->sep.view &&
+                                   g->stencil_store == VK_ATTACHMENT_STORE_OP_STORE));
+   bool sep_restore = g->sep.view && g->stencil_load == VK_ATTACHMENT_LOAD_OP_LOAD;
+   bool sep_store = g->sep.view && g->stencil_store == VK_ATTACHMENT_STORE_OP_STORE;
 
    u_foreach_bit(view, view_mask) {
    const bool replay = g->view_mask || view == 0;
    /* The attachments at layer base + view */
-   for (unsigned i = 0; i <= FD4VK_MAX_RTS; i++) {
-      struct fd4vk_attachment *a = i == FD4VK_MAX_RTS ? &g->zs
+   for (unsigned i = 0; i <= FD4VK_MAX_RTS + 1; i++) {
+      struct fd4vk_attachment *a = i == FD4VK_MAX_RTS + 1 ? &g->sep
+                                   : i == FD4VK_MAX_RTS ? &g->zs
                                    : i < g->color_count ? &g->color[i] : NULL;
       if (!a || !orig_views[i])
          continue;
       layer_views[i] = *orig_views[i];
       layer_views[i].offset +=
-         (uint64_t)view * fdl_layer_stride(&orig_views[i]->image->layout,
+         (uint64_t)view * fdl_layer_stride(fd4vk_image_plane_layout(
+                                              orig_views[i]->image,
+                                              orig_views[i]->layout_plane),
                                            orig_views[i]->vk.base_mip_level);
       a->view = &layer_views[i];
    }
@@ -3209,6 +3333,11 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
          }
          if (zs_restore || (odd_area && zs_store))
             emit_gmem_restore(cmd, ring, &g->zs, gmem.bin_w, fb_w, fb_h, tile);
+         if (sep_restore || (odd_area && sep_store)) {
+            emit_sep_msaa(ring, g->msaa, RB_RENDERING_PASS, true);
+            emit_gmem_restore(cmd, ring, &g->sep, gmem.bin_w, fb_w, fb_h, tile);
+            emit_sep_msaa(ring, g->msaa, RB_RENDERING_PASS, false);
+         }
 
          /* Clears, over the render area */
          emit_gmem_mrts(ring, g->color, g->color_count, gmem.bin_w, true, g->msaa);
@@ -3335,6 +3464,11 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
 
          if (zs_store)
             emit_gmem_resolve(ring, &g->zs, g->zs.view, g->msaa);
+         if (sep_store) {
+            emit_sep_msaa(ring, g->msaa, RB_RESOLVE_PASS, true);
+            emit_gmem_resolve(ring, &g->sep, g->sep.view, g->msaa);
+            emit_sep_msaa(ring, g->msaa, RB_RESOLVE_PASS, false);
+         }
          if (g->zs.resolve)
             emit_gmem_resolve(ring, &g->zs, g->zs.resolve, g->msaa);
          for (unsigned i = 0; i < g->color_count; i++) {
@@ -3358,6 +3492,7 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
    for (unsigned i = 0; i < g->color_count; i++)
       g->color[i].view = orig_views[i];
    g->zs.view = orig_views[FD4VK_MAX_RTS];
+   g->sep.view = orig_views[FD4VK_MAX_RTS + 1];
 
    /* Let the resolves land before anything else touches RB state */
    ring = fd4vk_cs_reserve(cmd, 16);
@@ -3414,6 +3549,9 @@ out:
    if (zres_comps)
       shader_resolve_mode(cmd, &zres_ms, &zres_dst, sres_area, 0, 0, zres_comps,
                           zres_d16);
+   if (sres_s)
+      shader_resolve_mode(cmd, &sres_s_ms, &sres_s_dst, sres_area, 0, 0, 0x1,
+                          false);
 }
 
 /* vkCmdClearAttachments: clear draws inside the pass */

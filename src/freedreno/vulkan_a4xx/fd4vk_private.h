@@ -156,7 +156,8 @@ struct fd4vk_image {
    uint64_t size; /* of all planes */
 
    /* Multi-planar (Y'CbCr) formats: the layouts of planes 1 and 2, and
-    * where each plane starts in the image */
+    * where each plane starts in the image; D32_SFLOAT_S8_UINT keeps its
+    * stencil (S8) in plane 1 */
    uint32_t plane_count;
    struct fdl_layout plane_layout[2];
    uint64_t plane_offset[3];
@@ -172,6 +173,16 @@ fd4vk_aspect_plane(VkImageAspectFlags aspect)
    return (aspect & VK_IMAGE_ASPECT_PLANE_2_BIT)   ? 2
           : (aspect & VK_IMAGE_ASPECT_PLANE_1_BIT) ? 1
                                                    : 0;
+}
+
+/* The plane of an aspect of an image: separate stencil is plane 1 */
+static inline uint32_t
+fd4vk_image_aspect_plane(const struct fd4vk_image *image, VkImageAspectFlags aspect)
+{
+   if (aspect == VK_IMAGE_ASPECT_STENCIL_BIT &&
+       image->vk.format == VK_FORMAT_D32_SFLOAT_S8_UINT)
+      return 1;
+   return fd4vk_aspect_plane(aspect);
 }
 
 static inline const struct fdl_layout *
@@ -203,6 +214,7 @@ struct fd4vk_image_view {
    bool astc_srgb;
    struct fd4vk_storage_state storage;
    struct fd_bo *bo; /* of the view's plane */
+   uint32_t layout_plane; /* the image plane of offset, bo and tex */
 
    /* Views with a Y'CbCr conversion sample every plane: the descriptors of
     * planes 1 and 2 (plane 0 is the above) */
@@ -333,6 +345,10 @@ struct fd4vk_gfx_state {
    uint32_t color_count;
    struct fd4vk_attachment color[FD4VK_MAX_RTS];
    struct fd4vk_attachment zs;
+   /* D32_SFLOAT_S8_UINT: zs is the depth plane, sep the stencil plane in
+    * a GMEM buffer of its own; views of the planes */
+   struct fd4vk_attachment sep;
+   struct fd4vk_image_view zs_plane_view, sep_view;
    bool has_depth, has_stencil;
    uint32_t zs_resolve_comps;
    VkAttachmentLoadOp stencil_load;
