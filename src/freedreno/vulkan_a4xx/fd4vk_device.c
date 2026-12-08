@@ -177,6 +177,7 @@ fd4vk_get_device_extensions(struct vk_device_extension_table *ext)
       .EXT_extended_dynamic_state = true,
       .EXT_extended_dynamic_state2 = true,
       .EXT_private_data = true,
+      .EXT_pipeline_creation_cache_control = true,
       /* Others */
       .KHR_index_type_uint8 = true,
       .EXT_index_type_uint8 = true,
@@ -242,6 +243,7 @@ fd4vk_get_features(struct vk_features *f)
       .privateData = true,
       .indexTypeUint8 = true,
       .ycbcrImageArrays = true,
+      .pipelineCreationCacheControl = true,
 
       /* Vulkan 1.3 */
       .maintenance4 = true,

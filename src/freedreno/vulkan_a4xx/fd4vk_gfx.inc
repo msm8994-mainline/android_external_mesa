@@ -360,7 +360,7 @@ fd4vk_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache cache,
                               VkPipeline *pPipelines)
 {
    VK_FROM_HANDLE(fd4vk_device, device, _device);
-   VkResult result = VK_SUCCESS;
+   VkResult result = VK_SUCCESS, compile_required = VK_SUCCESS;
 
    for (uint32_t i = 0; i < count; i++)
       pPipelines[i] = VK_NULL_HANDLE;
@@ -368,6 +368,14 @@ fd4vk_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache cache,
    for (uint32_t i = 0; i < count; i++) {
       const VkGraphicsPipelineCreateInfo *ci = &pCreateInfos[i];
       VK_FROM_HANDLE(vk_pipeline_layout, layout, ci->layout);
+      /* pipelineCreationCacheControl: without a pipeline cache every
+       * pipeline needs compiling */
+      if (ci->flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) {
+         compile_required = VK_PIPELINE_COMPILE_REQUIRED;
+         if (ci->flags & VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT)
+            break;
+         continue;
+      }
       const VkPipelineShaderStageCreateInfo *vs = NULL, *fs = NULL;
 
       for (uint32_t s = 0; s < ci->stageCount; s++) {
@@ -412,7 +420,7 @@ fd4vk_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache cache,
       pPipelines[i] = fd4vk_pipeline_to_handle(pipeline);
    }
 
-   return result;
+   return result != VK_SUCCESS ? result : compile_required;
 }
 
 void

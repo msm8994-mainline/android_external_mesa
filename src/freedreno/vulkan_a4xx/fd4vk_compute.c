@@ -941,7 +941,7 @@ fd4vk_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
 {
    VK_FROM_HANDLE(fd4vk_device, device, _device);
    struct ir3_compiler *compiler = device->pdev->compiler;
-   VkResult result = VK_SUCCESS;
+   VkResult result = VK_SUCCESS, compile_required = VK_SUCCESS;
 
    for (uint32_t i = 0; i < count; i++)
       pPipelines[i] = VK_NULL_HANDLE;
@@ -949,6 +949,14 @@ fd4vk_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
    for (uint32_t i = 0; i < count; i++) {
       const VkComputePipelineCreateInfo *ci = &pCreateInfos[i];
       VK_FROM_HANDLE(vk_pipeline_layout, layout, ci->layout);
+      /* pipelineCreationCacheControl: without a pipeline cache every
+       * pipeline needs compiling */
+      if (ci->flags & VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT) {
+         compile_required = VK_PIPELINE_COMPILE_REQUIRED;
+         if (ci->flags & VK_PIPELINE_CREATE_EARLY_RETURN_ON_FAILURE_BIT)
+            break;
+         continue;
+      }
 
       struct fd4vk_pipeline *pipeline =
          vk_object_zalloc(&device->vk, pAllocator, sizeof(*pipeline),
@@ -1051,7 +1059,7 @@ fd4vk_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
       pPipelines[i] = fd4vk_pipeline_to_handle(pipeline);
    }
 
-   return result;
+   return result != VK_SUCCESS ? result : compile_required;
 }
 
 VKAPI_ATTR void VKAPI_CALL
