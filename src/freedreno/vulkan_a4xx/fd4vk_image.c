@@ -818,7 +818,10 @@ view_init_plane(struct fd4vk_image_view *view, struct fd4vk_image *image,
    const uint32_t height0 =
       vk_format_get_plane_height(image->vk.format, plane, image->vk.extent.height);
    enum pipe_format ms_orig = PIPE_FORMAT_NONE;
-   if (image->vk.samples > 1 && fd4vk_ms_format(format) != format) {
+   /* Depth/stencil images keep their format when multisampled: so do their
+    * raw views (the D16 resolve reads one as R16_UINT) */
+   if (image->vk.samples > 1 && !vk_format_is_depth_or_stencil(image->vk.format) &&
+       fd4vk_ms_format(format) != format) {
       ms_orig = format;
       format = fd4vk_ms_format(format);
    }
