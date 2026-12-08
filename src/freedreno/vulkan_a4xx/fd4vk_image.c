@@ -851,6 +851,16 @@ view_init_plane(struct fd4vk_image_view *view, struct fd4vk_image *image,
             sw[i] = PIPE_SWIZZLE_1;
       }
    }
+   if (util_format_is_depth_or_stencil(format)) {
+      /* Depth or stencil reads as (D or S, 0, 0, 1); the formats describe
+       * no other channels, which would otherwise read the first */
+      for (unsigned i = 0; i < 4; i++) {
+         if (sw[i] == PIPE_SWIZZLE_Y || sw[i] == PIPE_SWIZZLE_Z)
+            sw[i] = PIPE_SWIZZLE_0;
+         else if (sw[i] == PIPE_SWIZZLE_W)
+            sw[i] = PIPE_SWIZZLE_1;
+      }
+   }
    if (format == PIPE_FORMAT_A4R4G4B4_UNORM) {
       /* VK B4G4R4A4 read through the B4G4R4A4 (pipe order) decoder */
       static const unsigned pre[4] = { PIPE_SWIZZLE_Y, PIPE_SWIZZLE_X,
