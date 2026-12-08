@@ -201,10 +201,13 @@ gfx_stage_to_nir(struct fd4vk_device *device, struct fd4vk_pipeline *pipeline,
             nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_subgroup_trivial,
             nir_metadata_control_flow, NULL);
-   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_descriptor_intrin,
-            nir_metadata_control_flow, pipeline);
+   /* Before the descriptor lowering: the casts from load_vulkan_descriptor
+    * give the UBO loads their range, which lets ir3 move dynamically
+    * indexed arrays into the const file instead of ldg loads */
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo | nir_var_mem_ubo,
             nir_address_format_32bit_index_offset);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_descriptor_intrin,
+            nir_metadata_control_flow, pipeline);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,
             nir_address_format_32bit_offset);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_push_constant,
