@@ -1619,14 +1619,27 @@ draw_dwords(struct fd4vk_pipeline *pipeline, const struct ir3_shader_variant *vp
           32 * pipeline->img_count + extra;
 }
 
+static void bin_fail(struct fd4vk_gfx_state *g, enum fd4vk_bin_reason reason);
+
 static struct fd_ringbuffer *
 draw_begin(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline **pipeline,
            const struct ir3_shader_variant **vp,
            const struct ir3_shader_variant **fp, uint32_t extra)
 {
+   struct fd4vk_gfx_state *g = &cmd->gfx_state;
    *pipeline = cmd->gfx.pipeline;
-   if (!*pipeline || !cmd->gfx_state.rendering)
+   if (!*pipeline || !g->rendering)
       return NULL;
+   /* A pass without attachments renders with the pipeline's sample count */
+   if (!g->msaa && (*pipeline)->raster_samples > 1 && !g->zs.view) {
+      bool any = false;
+      for (unsigned i = 0; i < g->color_count; i++)
+         any |= g->color[i].view != NULL;
+      if (!any) {
+         g->msaa = msaa_value((*pipeline)->raster_samples);
+         bin_fail(g, FD4VK_BIN_MSAA);
+      }
+   }
    if (!gfx_variants(cmd, *pipeline, vp, fp)) {
       vk_command_buffer_set_error(&cmd->vk, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       return NULL;
