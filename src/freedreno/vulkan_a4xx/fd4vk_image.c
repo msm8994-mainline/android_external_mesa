@@ -209,7 +209,8 @@ fd4vk_image_features(VkFormat vk_format)
    if (vk_format_is_depth_or_stencil(vk_format) &&
        format != PIPE_FORMAT_Z16_UNORM &&
        format != PIPE_FORMAT_Z24_UNORM_S8_UINT &&
-       format != PIPE_FORMAT_Z24X8_UNORM)
+       format != PIPE_FORMAT_Z24X8_UNORM &&
+       format != PIPE_FORMAT_Z32_FLOAT)
       return 0;
    if (desc->layout == UTIL_FORMAT_LAYOUT_PLANAR2 ||
        desc->layout == UTIL_FORMAT_LAYOUT_PLANAR3)

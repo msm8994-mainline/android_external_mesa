@@ -2679,6 +2679,9 @@ fd4vk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage _image,
       if (format == PIPE_FORMAT_Z16_UNORM) {
          util_format_pack_z_float(format, pattern, &value->depth, 1);
          mask[0] = 0xffff;
+      } else if (format == PIPE_FORMAT_Z32_FLOAT) {
+         pattern[0] = fui(value->depth);
+         mask[0] = 0xffffffff;
       } else {
          /* Z24S8: depth in the low 24 bits, stencil in the top byte */
          if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
