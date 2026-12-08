@@ -397,6 +397,71 @@ emit_intrinsic_atomic_image(struct ir3_context *ctx, nir_intrinsic_instr *intr)
    return atomic;
 }
 
+/* Global memory (Vulkan bufferDeviceAddress), as ir3_a6xx.c: ldg/stg take
+ * the 64-bit address in a register pair. Offsets the instruction cannot
+ * encode are added to the low half (the GPU VA is 32 bits) */
+static struct ir3_instruction *
+global_addr(struct ir3_context *ctx, nir_src *addr_src, nir_src *off_src,
+            int range, int *imm)
+{
+   struct ir3_builder *b = &ctx->build;
+   struct ir3_instruction *const *addr = ir3_get_src(ctx, addr_src);
+
+   if (nir_src_is_const(*off_src) && nir_src_as_int(*off_src) < range &&
+       nir_src_as_int(*off_src) > -range) {
+      *imm = nir_src_as_int(*off_src) * 4;
+      return ir3_collect(b, addr[0], addr[1]);
+   }
+
+   struct ir3_instruction *off = ir3_get_src(ctx, off_src)[0];
+   off = ir3_SHL_B(b, off, 0, create_immed(b, 2), 0);
+   *imm = 0;
+   return ir3_collect(b, ir3_ADD_U(b, addr[0], 0, off, 0), addr[1]);
+}
+
+static void
+emit_intrinsic_load_global_ir3(struct ir3_context *ctx,
+                               nir_intrinsic_instr *intr,
+                               struct ir3_instruction **dst)
+{
+   struct ir3_builder *b = &ctx->build;
+   unsigned ncomp = nir_intrinsic_dest_components(intr);
+   int imm;
+   struct ir3_instruction *addr =
+      global_addr(ctx, &intr->src[0], &intr->src[1], 1 << 8, &imm);
+
+   struct ir3_instruction *load =
+      ir3_LDG(b, addr, 0, create_immed(b, imm), 0, create_immed(b, ncomp), 0);
+   load->cat6.type = type_uint_size(intr->def.bit_size);
+   load->dsts[0]->wrmask = MASK(ncomp);
+   load->barrier_class = IR3_BARRIER_BUFFER_R;
+   load->barrier_conflict = IR3_BARRIER_BUFFER_W;
+
+   ir3_split_dest(b, dst, load, 0, ncomp);
+}
+
+static void
+emit_intrinsic_store_global_ir3(struct ir3_context *ctx,
+                                nir_intrinsic_instr *intr)
+{
+   struct ir3_builder *b = &ctx->build;
+   unsigned ncomp = nir_intrinsic_src_components(intr, 0);
+   int imm;
+   struct ir3_instruction *addr =
+      global_addr(ctx, &intr->src[1], &intr->src[2], 1 << 10, &imm);
+   struct ir3_instruction *value =
+      ir3_create_collect(b, ir3_get_src(ctx, &intr->src[0]), ncomp);
+
+   struct ir3_instruction *stg =
+      ir3_STG(b, addr, 0, create_immed(b, imm), 0, value, 0,
+              create_immed(b, ncomp), 0);
+   stg->cat6.type = type_uint_size(intr->src[0].ssa->bit_size);
+   stg->cat6.iim_val = 1;
+   array_insert(ctx->block, ctx->block->keeps, stg);
+   stg->barrier_class = IR3_BARRIER_BUFFER_W;
+   stg->barrier_conflict = IR3_BARRIER_BUFFER_R | IR3_BARRIER_BUFFER_W;
+}
+
 static struct ir3_instruction *
 emit_intrinsic_atomic_global(struct ir3_context *ctx, nir_intrinsic_instr *intr)
 {
@@ -411,7 +476,7 @@ const struct ir3_context_funcs ir3_a4xx_funcs = {
    .emit_intrinsic_store_image = emit_intrinsic_store_image,
    .emit_intrinsic_atomic_image = emit_intrinsic_atomic_image,
    .emit_intrinsic_image_size = emit_intrinsic_image_size_tex,
-   .emit_intrinsic_load_global_ir3 = NULL,
-   .emit_intrinsic_store_global_ir3 = NULL,
+   .emit_intrinsic_load_global_ir3 = emit_intrinsic_load_global_ir3,
+   .emit_intrinsic_store_global_ir3 = emit_intrinsic_store_global_ir3,
    .emit_intrinsic_atomic_global = emit_intrinsic_atomic_global,
 };
