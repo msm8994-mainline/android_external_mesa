@@ -20,6 +20,8 @@
 #include <vndk/hardware_buffer.h>
 #endif
 #include "vk_drm_syncobj.h"
+#include "vk_cmd_enqueue_entrypoints.h"
+#include "vk_common_entrypoints.h"
 #include "ir3/ir3_compiler.h"
 #include "util/os_misc.h"
 
@@ -572,9 +574,13 @@ fd4vk_CreateDevice(VkPhysicalDevice physicalDevice,
    if (!device)
       return vk_error(pdev, VK_ERROR_OUT_OF_HOST_MEMORY);
 
+   /* Secondary command buffers record their commands, which
+    * vkCmdExecuteCommands replays through command_dispatch_table */
    struct vk_device_dispatch_table dispatch_table;
    vk_device_dispatch_table_from_entrypoints(
-      &dispatch_table, &fd4vk_device_entrypoints, true);
+      &dispatch_table, &vk_cmd_enqueue_unless_primary_device_entrypoints, true);
+   vk_device_dispatch_table_from_entrypoints(
+      &dispatch_table, &fd4vk_device_entrypoints, false);
 
    result = vk_device_init(&device->vk, &pdev->vk, &dispatch_table,
                            pCreateInfo, pAllocator);
@@ -585,6 +591,11 @@ fd4vk_CreateDevice(VkPhysicalDevice physicalDevice,
 
    device->pdev = pdev;
    device->dev = pdev->dev;
+   vk_device_dispatch_table_from_entrypoints(
+      &device->cmd_dispatch, &fd4vk_device_entrypoints, true);
+   vk_device_dispatch_table_from_entrypoints(
+      &device->cmd_dispatch, &vk_common_device_entrypoints, false);
+   device->vk.command_dispatch_table = &device->cmd_dispatch;
    vk_device_set_drm_fd(&device->vk, pdev->fd);
    device->vk.command_buffer_ops = &fd4vk_cmd_buffer_ops;
    simple_mtx_init(&device->meta_lock, mtx_plain);

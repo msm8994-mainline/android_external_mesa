@@ -98,6 +98,9 @@ struct fd4vk_device {
    struct fd4vk_queue queues[FD4VK_QUEUE_COUNT];
    uint32_t queue_count;
 
+   /* The driver's command entrypoints, for primaries and replays */
+   struct vk_device_dispatch_table cmd_dispatch;
+
    /* Internal compute pipelines for transfer commands, made on first use */
    simple_mtx_t meta_lock;
    VkDescriptorSetLayout meta_set_layout;
