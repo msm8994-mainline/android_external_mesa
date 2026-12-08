@@ -275,7 +275,7 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
       compiler->max_const_pipeline = 512;
       compiler->max_const_geom = 512;
       compiler->max_const_frag = 512;
-      compiler->max_const_compute = 512;
+      compiler->max_const_compute = compiler->gen == 4 ? 192 : 512;
 
       /* Note: this will have to change if/when we support tess+GS on
        * earlier gen's.
