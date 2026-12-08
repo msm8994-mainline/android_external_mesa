@@ -1677,6 +1677,31 @@ tg4_int_border(uint8_t *entry, const struct fd4vk_sampler *samp,
    }
 }
 
+/* VK B4G4R4A4 views (A4R4G4B4 in pipe terms) read their texels through
+ * the B4G4R4A4 decoder with a reordering swizzle (see the views); the
+ * border colour does not go through that reordering, so its channels go
+ * where the view reads them: R, G, B, A from entries 1, 2, 3, 0 */
+static void
+view_border(uint8_t *entry, const struct fd4vk_image_view *iv)
+{
+   if (!iv || iv->format != PIPE_FORMAT_A4R4G4B4_UNORM)
+      return;
+
+   static const unsigned slot[4] = { 1, 2, 3, 0 };
+   uint16_t *bcolor = (uint16_t *)entry;
+   uint32_t *bcolor32 = (uint32_t *)&bcolor[16];
+   uint16_t h[4];
+   uint32_t f[4];
+   for (unsigned i = 0; i < 4; i++) {
+      h[i] = bcolor[i];
+      f[i] = bcolor32[i];
+   }
+   for (unsigned i = 0; i < 4; i++) {
+      bcolor[slot[i]] = h[i];
+      bcolor32[slot[i]] = f[i];
+   }
+}
+
 /* Samplers, textures and border colors of a stage, as emit_textures() */
 static void
 emit_textures(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
@@ -1750,9 +1775,11 @@ emit_textures(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
             if (bound->samp[i]) {
                memcpy(map + i * FD4VK_BORDER_SIZE, bound->samp[i]->border,
                       FD4VK_BORDER_SIZE);
+               const struct fd4vk_image_view *iv =
+                  i < FD4VK_MAX_TEX ? bound->tex[i].iview : NULL;
                if (pipeline->uses_tg4)
-                  tg4_int_border(map + i * FD4VK_BORDER_SIZE, bound->samp[i],
-                                 i < FD4VK_MAX_TEX ? bound->tex[i].iview : NULL);
+                  tg4_int_border(map + i * FD4VK_BORDER_SIZE, bound->samp[i], iv);
+               view_border(map + i * FD4VK_BORDER_SIZE, iv);
             }
          }
          OUT_PKT0(ring, bcolor_reg, 1);
