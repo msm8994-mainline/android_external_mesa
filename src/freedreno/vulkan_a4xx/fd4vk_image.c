@@ -805,7 +805,13 @@ view_init_plane(struct fd4vk_image_view *view, struct fd4vk_image *image,
                 uint32_t levels, uint32_t base_layer, uint32_t layers,
                 const VkComponentMapping *swizzle)
 {
-   enum pipe_format format = fd4vk_pipe_format(vk_format, aspects);
+   /* The stencil aspect of D24S8 (the runtime's view format is S8_UINT, a
+    * byte per texel) is the top byte of each 32-bit texel */
+   enum pipe_format format =
+      image->vk.format == VK_FORMAT_D24_UNORM_S8_UINT &&
+            aspects == VK_IMAGE_ASPECT_STENCIL_BIT
+         ? fd4vk_pipe_format(image->vk.format, aspects)
+         : fd4vk_pipe_format(vk_format, aspects);
    const struct fdl_layout *l = fd4vk_image_plane_layout(image, plane);
    const uint32_t width0 =
       vk_format_get_plane_width(image->vk.format, plane, image->vk.extent.width);
