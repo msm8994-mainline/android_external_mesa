@@ -279,6 +279,18 @@ struct fd4vk_bin_patch {
    uint32_t initiator;
 };
 
+/* vkCmdClearAttachments rects on layers past 0 of a layered pass: cleared
+ * when that layer's tiles are rendered */
+struct fd4vk_layer_clear {
+   VkRect2D rect;
+   uint32_t first, count; /* layers */
+   uint32_t cmask;
+   VkClearColorValue colors[FD4VK_MAX_RTS];
+   VkImageAspectFlags zs;
+   float depth;
+   uint32_t stencil;
+};
+
 /* Graphics state of a command buffer */
 struct fd4vk_gfx_state {
    struct vk_vertex_input_state vi;
@@ -298,6 +310,8 @@ struct fd4vk_gfx_state {
    /* Render pass */
    bool rendering;
    uint32_t view_mask;
+   uint32_t layer_count;
+   struct util_dynarray layer_clears; /* fd4vk_layer_clear */
    VkRect2D area;
    uint32_t color_count;
    struct fd4vk_attachment color[FD4VK_MAX_RTS];

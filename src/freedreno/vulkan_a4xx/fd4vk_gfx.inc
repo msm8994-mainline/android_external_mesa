@@ -2204,6 +2204,8 @@ fd4vk_CmdBeginRendering(VkCommandBuffer commandBuffer,
 
    g->area = pRenderingInfo->renderArea;
    g->view_mask = pRenderingInfo->viewMask;
+   g->layer_count = MAX2(pRenderingInfo->layerCount, 1);
+   util_dynarray_clear(&g->layer_clears);
    bool resuming = pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT;
    bool suspending = pRenderingInfo->flags & VK_RENDERING_SUSPENDING_BIT;
    g->color_count = MIN2(pRenderingInfo->colorAttachmentCount, FD4VK_MAX_RTS);
@@ -2903,8 +2905,25 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
       OUT_RING(ring, 0);
    }
 
-   /* Multiview: the pass again for every view, on the view's layer */
+   /* Multiview: the pass again for every view, on the view's layer.
+    * Layered passes: draws reach only layer 0 (nothing writes gl_Layer),
+    * the other layers get their load op clears and vkCmdClearAttachments
+    * rects */
    uint32_t view_mask = g->view_mask ? g->view_mask : 1;
+   if (!g->view_mask) {
+      bool load_clear = false;
+      for (unsigned i = 0; i < g->color_count; i++)
+         load_clear |= g->color[i].view && g->color[i].load == VK_ATTACHMENT_LOAD_OP_CLEAR;
+      load_clear |= g->zs.view && (g->zs.load == VK_ATTACHMENT_LOAD_OP_CLEAR ||
+                                   g->stencil_load == VK_ATTACHMENT_LOAD_OP_CLEAR);
+      for (uint32_t l = 1; l < MIN2(g->layer_count, 32); l++) {
+         bool used = load_clear;
+         util_dynarray_foreach(&g->layer_clears, struct fd4vk_layer_clear, lc)
+            used |= l >= lc->first && l - lc->first < lc->count;
+         if (used)
+            view_mask |= 1u << l;
+      }
+   }
    uint32_t nviews = util_bitcount(view_mask);
    uint32_t ntiles = gmem.nbins_x * gmem.nbins_y * nviews;
 
@@ -2953,6 +2972,7 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
                                   g->stencil_store == VK_ATTACHMENT_STORE_OP_STORE);
 
    u_foreach_bit(view, view_mask) {
+   const bool replay = g->view_mask || view == 0;
    /* The attachments at layer base + view */
    for (unsigned i = 0; i <= FD4VK_MAX_RTS; i++) {
       struct fd4vk_attachment *a = i == FD4VK_MAX_RTS ? &g->zs
@@ -3043,11 +3063,11 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
                            A4XX_GRAS_SC_CONTROL_RASTER_MODE(0));
 
          /* gl_ViewIndex for the pass's shaders (c0.x) */
-         const uint32_t view_const[4] = { view, 0, 0, 0 };
+         const uint32_t view_const[4] = { g->view_mask ? view : 0, 0, 0, 0 };
          emit_const_direct(ring, SB4_VS_SHADER, 0, 4, view_const);
          emit_const_direct(ring, SB4_FS_SHADER, 0, 4, view_const);
 
-         if (binning) {
+         if (binning && replay) {
             /* fd4_emit_tile_renderprep(): the tile's visibility stream */
             uint32_t p = (ty / vsc.maxph) * vsc.cols + tx / vsc.maxpw;
             uint32_t n = (ty - vsc.pipe[p].y) * vsc.pipe[p].w +
@@ -3069,9 +3089,21 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
          }
 
          /* The pass, called from the submit's primary ring */
-         list_for_each_entry(struct fd4vk_cs_chunk, chunk, &g->pass_chunks, link) {
-            if (chunk->ring->cur != chunk->ring->start)
-               fd4vk_cmd_add_ref(cmd, chunk->ring);
+         if (replay) {
+            list_for_each_entry(struct fd4vk_cs_chunk, chunk, &g->pass_chunks, link) {
+               if (chunk->ring->cur != chunk->ring->start)
+                  fd4vk_cmd_add_ref(cmd, chunk->ring);
+            }
+         } else {
+            util_dynarray_foreach(&g->layer_clears, struct fd4vk_layer_clear, lc) {
+               if (view < lc->first || view - lc->first >= lc->count)
+                  continue;
+               ring = fd4vk_cs_reserve(cmd, 2000);
+               if (!ring)
+                  goto out;
+               emit_gmem_clear(cmd, ring, fb_w, fb_h, lc->rect, lc->cmask,
+                               lc->colors, lc->zs, lc->depth, lc->stencil);
+            }
          }
          ring = fd4vk_cs_reserve(cmd, 4000);
          if (!ring)
@@ -3227,10 +3259,23 @@ fd4vk_CmdClearAttachments(VkCommandBuffer commandBuffer, uint32_t count,
    uint32_t fb_w = g->area.offset.x + g->area.extent.width;
    uint32_t fb_h = g->area.offset.y + g->area.extent.height;
    for (uint32_t r = 0; r < rectCount; r++) {
+      const VkClearRect *cr = &pRects[r];
+      /* Layers past 0 of a layered pass: cleared with their tiles */
+      if (!g->view_mask && cr->baseArrayLayer + cr->layerCount > 1) {
+         struct fd4vk_layer_clear lc = {
+            .rect = cr->rect, .first = MAX2(cr->baseArrayLayer, 1),
+            .count = cr->baseArrayLayer + cr->layerCount - MAX2(cr->baseArrayLayer, 1),
+            .cmask = cmask, .zs = zs, .depth = depth, .stencil = stencil,
+         };
+         memcpy(lc.colors, colors, sizeof(lc.colors));
+         util_dynarray_append(&g->layer_clears, struct fd4vk_layer_clear, lc);
+      }
+      if (!g->view_mask && cr->baseArrayLayer > 0)
+         continue;
       struct fd_ringbuffer *ring = fd4vk_cs_reserve(cmd, 2000);
       if (!ring)
          return;
-      emit_gmem_clear(cmd, ring, fb_w, fb_h, pRects[r].rect, cmask, colors, zs,
+      emit_gmem_clear(cmd, ring, fb_w, fb_h, cr->rect, cmask, colors, zs,
                       depth, stencil);
    }
 }
