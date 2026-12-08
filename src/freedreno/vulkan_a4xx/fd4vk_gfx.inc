@@ -1516,6 +1516,20 @@ emit_draw_state(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
       emit_consts(cmd, ring, SB4_FS_SHADER, &cmd->gfx, pipeline, fp, cmd->push);
       emit_immediates(ring, SB4_FS_SHADER, fp);
    }
+   /* Multiview: gl_ViewIndex (c0.x) of the view being replayed, from the
+    * memory the tile code writes, with every draw */
+   if (g->view_bo) {
+      for (unsigned sb = 0; sb < 2; sb++) {
+         OUT_PKT3(ring, CP_LOAD_STATE4, 2);
+         OUT_RING(ring, CP_LOAD_STATE4_0_DST_OFF(0) |
+                           CP_LOAD_STATE4_0_STATE_SRC(SS4_INDIRECT) |
+                           CP_LOAD_STATE4_0_STATE_BLOCK(sb ? SB4_FS_SHADER
+                                                           : SB4_VS_SHADER) |
+                           CP_LOAD_STATE4_0_NUM_UNIT(1));
+         OUT_RELOC(ring, g->view_bo, g->view_off,
+                   CP_LOAD_STATE4_1_STATE_TYPE(ST4_CONSTANTS), 0);
+      }
+   }
 
    OUT_PKT0(ring, REG_A4XX_VFD_INDEX_OFFSET, 2);
    OUT_RING(ring, vtxid_base);
@@ -2205,6 +2219,14 @@ fd4vk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    g->area = pRenderingInfo->renderArea;
    g->view_mask = pRenderingInfo->viewMask;
    g->layer_count = MAX2(pRenderingInfo->layerCount, 1);
+   g->view_bo = NULL;
+   if (g->view_mask) {
+      uint32_t *map = fd4vk_cmd_upload(cmd, 16, 16, &g->view_bo, &g->view_off);
+      if (map)
+         memset(map, 0, 16);
+      else
+         g->view_bo = NULL;
+   }
    util_dynarray_clear(&g->layer_clears);
    bool resuming = pRenderingInfo->flags & VK_RENDERING_RESUMING_BIT;
    bool suspending = pRenderingInfo->flags & VK_RENDERING_SUSPENDING_BIT;
@@ -3066,6 +3088,16 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
          const uint32_t view_const[4] = { g->view_mask ? view : 0, 0, 0, 0 };
          emit_const_direct(ring, SB4_VS_SHADER, 0, 4, view_const);
          emit_const_direct(ring, SB4_FS_SHADER, 0, 4, view_const);
+         if (g->view_bo) {
+            OUT_PKT3(ring, CP_MEM_WRITE, 5);
+            OUT_RELOC(ring, g->view_bo, g->view_off, 0, 0);
+            for (unsigned i = 0; i < 4; i++)
+               OUT_RING(ring, view_const[i]);
+            OUT_PKT3(ring, CP_WAIT_MEM_WRITES, 1);
+            OUT_RING(ring, 0);
+            OUT_PKT3(ring, CP_WAIT_FOR_ME, 1);
+            OUT_RING(ring, 0);
+         }
 
          if (binning && replay) {
             /* fd4_emit_tile_renderprep(): the tile's visibility stream */

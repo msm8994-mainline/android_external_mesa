@@ -311,6 +311,10 @@ struct fd4vk_gfx_state {
    bool rendering;
    uint32_t view_mask;
    uint32_t layer_count;
+   /* Multiview: the view index of the tile being rendered, in memory, for
+    * the pass's draws to load */
+   struct fd_bo *view_bo;
+   uint32_t view_off;
    struct util_dynarray layer_clears; /* fd4vk_layer_clear */
    VkRect2D area;
    uint32_t color_count;
