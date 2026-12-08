@@ -303,6 +303,7 @@ struct fd4vk_gfx_state {
    struct fd4vk_attachment color[FD4VK_MAX_RTS];
    struct fd4vk_attachment zs;
    bool has_depth, has_stencil;
+   uint32_t zs_resolve_comps;
    VkAttachmentLoadOp stencil_load;
    VkAttachmentStoreOp stencil_store;
 

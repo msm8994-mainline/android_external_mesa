@@ -2191,6 +2191,20 @@ fd4vk_CmdBeginRendering(VkCommandBuffer commandBuffer,
    fill_attachment(&g->zs, d ? d : s, 0);
    g->has_depth = d != NULL;
    g->has_stencil = s != NULL;
+
+   /* Depth/stencil resolves (SAMPLE_ZERO): the aspects that resolve, as
+    * components of the raw color format the resolve copies through */
+   g->zs_resolve_comps = 0;
+   if (g->zs.view) {
+      bool d_res = d && d->resolveMode != VK_RESOLVE_MODE_NONE;
+      bool s_res = s && s->resolveMode != VK_RESOLVE_MODE_NONE;
+      g->zs.resolve = fd4vk_image_view_from_handle(
+         d_res ? d->resolveImageView : s_res ? s->resolveImageView : VK_NULL_HANDLE);
+      if (g->zs.format == PIPE_FORMAT_Z24_UNORM_S8_UINT)
+         g->zs_resolve_comps = (d_res ? 0x7 : 0) | (s_res ? 0x8 : 0);
+      else if (d_res)
+         g->zs_resolve_comps = g->zs.format == PIPE_FORMAT_Z16_UNORM ? 0x1 : 0xf;
+   }
    if (g->zs.view && g->zs.format == PIPE_FORMAT_Z24_UNORM_S8_UINT) {
       /* Both aspects live in one GMEM buffer */
       if (!d)
@@ -2601,19 +2615,22 @@ needs_shader_resolve(const struct fd4vk_attachment *att)
           (att->format != real || util_format_is_pure_integer(att->format));
 }
 
+/* comps: the components of dst written (the others are loaded) */
 static void
 shader_resolve(struct fd4vk_cmd_buffer *cmd, struct fd4vk_image_view *ms,
                struct fd4vk_image_view *dst, VkRect2D area, int32_t dx,
-               int32_t dy)
+               int32_t dy, uint32_t comps)
 {
    enum pipe_format dfmt = vk_format_to_pipe_format(dst->vk.format);
    unsigned kind = util_format_is_pure_uint(dfmt) ? 1
                    : util_format_is_pure_sint(dfmt) ? 2 : 0;
+   uint32_t all = BITFIELD_MASK(util_format_get_nr_components(dfmt));
    VkRenderingAttachmentInfo att = {
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
       .imageView = fd4vk_image_view_to_handle(dst),
       .imageLayout = VK_IMAGE_LAYOUT_GENERAL,
-      .loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE,
+      .loadOp = (comps & all) == all ? VK_ATTACHMENT_LOAD_OP_DONT_CARE
+                                     : VK_ATTACHMENT_LOAD_OP_LOAD,
       .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
    };
    VkRenderingInfo ri = {
@@ -2633,7 +2650,7 @@ shader_resolve(struct fd4vk_cmd_buffer *cmd, struct fd4vk_image_view *ms,
       uint32_t fb_h = area.offset.y + area.extent.height;
       struct fd4vk_mrt mrt = { .format = dfmt, .decode_srgb = true };
       emit_program(ring, pipeline->vs, pipeline->fs, 1, &mrt, false, 0, false);
-      emit_internal_state(ring, fb_w, fb_h, 0xf, 0xf);
+      emit_internal_state(ring, fb_w, fb_h, comps & 0xf, 0xf);
       const struct fd4vk_sampler nearest = {
          .samp = {
             A4XX_TEX_SAMP_0_XY_MAG(A4XX_TEX_NEAREST) |
@@ -2658,6 +2675,24 @@ shader_resolve(struct fd4vk_cmd_buffer *cmd, struct fd4vk_image_view *ms,
    fd4vk_CmdEndRendering(fd4vk_cmd_buffer_to_handle(cmd));
 }
 
+/* A depth/stencil view's texels as a raw unsigned color format */
+static void
+raw_zs_view(struct fd4vk_image_view *v, const struct fd4vk_image_view *iv)
+{
+   const VkComponentMapping identity = { 0 };
+   VkFormat f = iv->vk.format == VK_FORMAT_D16_UNORM ? VK_FORMAT_R16_UINT
+                                                     : VK_FORMAT_R8G8B8A8_UINT;
+
+   memset(v, 0, sizeof(*v));
+   fd4vk_image_view_init(v, iv->image, VK_IMAGE_VIEW_TYPE_2D, f,
+                         VK_IMAGE_ASPECT_COLOR_BIT, iv->vk.base_mip_level, 1,
+                         iv->vk.base_array_layer, 1, &identity);
+   v->vk.format = f;
+   v->vk.base_mip_level = iv->vk.base_mip_level;
+   v->vk.base_array_layer = iv->vk.base_array_layer;
+   v->image = iv->image;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
 {
@@ -2667,6 +2702,8 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
    struct fd4vk_image_view *sres_ms[FD4VK_MAX_RTS], *sres_dst[FD4VK_MAX_RTS];
    unsigned sres_count = 0;
    VkRect2D sres_area = g->area;
+   struct fd4vk_image_view zres_ms, zres_dst;
+   uint32_t zres_comps = 0;
 
    if (!g->rendering)
       return;
@@ -2692,6 +2729,15 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
          g->color[i].store = VK_ATTACHMENT_STORE_OP_STORE;
          g->color[i].resolve = NULL;
       }
+   }
+   /* Depth/stencil: the copy engine averages, Vulkan's SAMPLE_ZERO wants
+    * sample 0 */
+   if (g->zs.view && g->zs.resolve && g->zs.view->image->vk.samples > 1) {
+      raw_zs_view(&zres_ms, g->zs.view);
+      raw_zs_view(&zres_dst, g->zs.resolve);
+      zres_comps = g->zs_resolve_comps;
+      g->zs.store = g->stencil_store = VK_ATTACHMENT_STORE_OP_STORE;
+      g->zs.resolve = NULL;
    }
 
    calc_gmem(cmd, &gmem);
@@ -3109,7 +3155,9 @@ out:
    g->bin_ring = NULL;
 
    for (unsigned i = 0; i < sres_count; i++)
-      shader_resolve(cmd, sres_ms[i], sres_dst[i], sres_area, 0, 0);
+      shader_resolve(cmd, sres_ms[i], sres_dst[i], sres_area, 0, 0, 0xf);
+   if (zres_comps)
+      shader_resolve(cmd, &zres_ms, &zres_dst, sres_area, 0, 0, zres_comps);
 }
 
 /* vkCmdClearAttachments: clear draws inside the pass */
@@ -3355,7 +3403,7 @@ fd4vk_CmdResolveImage2(VkCommandBuffer commandBuffer,
                                  (VkRect2D) { { r->dstOffset.x, r->dstOffset.y },
                                               { r->extent.width, r->extent.height } },
                                  r->srcOffset.x - r->dstOffset.x,
-                                 r->srcOffset.y - r->dstOffset.y);
+                                 r->srcOffset.y - r->dstOffset.y, 0xf);
                continue;
             }
             VkRenderingAttachmentInfo att = {
