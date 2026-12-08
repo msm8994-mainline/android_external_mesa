@@ -372,7 +372,10 @@ fd4vk_get_properties(struct fd4vk_physical_device *pdev,
 
       /* Vulkan 1.1: subgroups are one invocation wide */
       .subgroupSize = 1,
-      .subgroupSupportedStages = VK_SHADER_STAGE_ALL,
+      /* the stages fd4vk runs: no geometry or tessellation */
+      .subgroupSupportedStages = VK_SHADER_STAGE_VERTEX_BIT |
+                                 VK_SHADER_STAGE_FRAGMENT_BIT |
+                                 VK_SHADER_STAGE_COMPUTE_BIT,
       .subgroupSupportedOperations = VK_SUBGROUP_FEATURE_BASIC_BIT |
                                      VK_SUBGROUP_FEATURE_VOTE_BIT,
       .subgroupQuadOperationsInAllStages = false,
