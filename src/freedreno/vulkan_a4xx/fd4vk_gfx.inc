@@ -3237,6 +3237,25 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
                                ntiles, samples_stride,
                                g->occ[i].start * 128, g->occ[i].end * 128,
                                g->occ[i].bo, g->occ[i].offset, g->occ[i].final);
+      /* Multiview: the query takes one slot per view; the first has the
+       * samples of all views, the others 0 */
+      if (g->occ[i].final && g->view_mask) {
+         for (uint32_t k = 1; k < util_bitcount(g->view_mask); k++) {
+            ring = fd4vk_cs_reserve(cmd, 16);
+            if (!ring)
+               break;
+            OUT_PKT3(ring, CP_EVENT_WRITE, 1);
+            OUT_RING(ring, CACHE_FLUSH);
+            OUT_PKT3(ring, CP_WAIT_FOR_IDLE, 1);
+            OUT_RING(ring, 0);
+            OUT_PKT3(ring, CP_MEM_WRITE, 5);
+            OUT_RELOC(ring, g->occ[i].bo, g->occ[i].offset + k * FD4VK_QUERY_SLOT, 0, 0);
+            OUT_RING(ring, 0);
+            OUT_RING(ring, 0);
+            OUT_RING(ring, 1);
+            OUT_RING(ring, 0);
+         }
+      }
    }
 
 out:

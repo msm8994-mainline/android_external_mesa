@@ -47,6 +47,9 @@
 
 #define FD4VK_MAX_RTS 8
 
+/* Bytes per query of a query pool: 64-bit result, 64-bit availability */
+#define FD4VK_QUERY_SLOT 16
+
 /* Binning: the size words of the 8 VSC pipes, then each pipe's visibility
  * stream (as the A4xx GL driver's vsc_size_mem and vsc_pipe_bo[]) */
 #define FD4VK_VSC_PIPE_SIZE 0x40000

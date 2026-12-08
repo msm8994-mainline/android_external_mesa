@@ -154,7 +154,7 @@ struct fd4vk_query_pool {
 VK_DEFINE_NONDISP_HANDLE_CASTS(fd4vk_query_pool, vk.base, VkQueryPool,
                                VK_OBJECT_TYPE_QUERY_POOL)
 
-#define QUERY_SLOT 16
+#define QUERY_SLOT FD4VK_QUERY_SLOT
 #define QUERY_RESULT(q) ((q) * QUERY_SLOT)
 #define QUERY_AVAIL(q) ((q) * QUERY_SLOT + 8)
 
