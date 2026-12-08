@@ -1260,7 +1260,15 @@ emit_draw_state(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
 
    OUT_PKT0(ring, REG_A4XX_GRAS_SU_POLY_OFFSET_SCALE, 3);
    OUT_RING(ring, A4XX_GRAS_SU_POLY_OFFSET_SCALE(dyn->rs.depth_bias.slope_factor));
-   OUT_RING(ring, A4XX_GRAS_SU_POLY_OFFSET_OFFSET(dyn->rs.depth_bias.constant_factor * 2.0f));
+   /* The offset wraps around past 2^bits units of the depth buffer instead
+    * of saturating: limit it to half the depth range, still enough to push
+    * any depth past 0 or 1 for the clamp */
+   uint32_t bias_bits = MIN2(depth_bits(g->has_depth ? g->zs.format
+                                                     : PIPE_FORMAT_NONE), 24);
+   float bias_max = (float)(1u << (bias_bits - 1));
+   OUT_RING(ring, A4XX_GRAS_SU_POLY_OFFSET_OFFSET(
+                     CLAMP(dyn->rs.depth_bias.constant_factor * 2.0f,
+                           -bias_max, bias_max)));
    OUT_RING(ring, A4XX_GRAS_SU_POLY_OFFSET_CLAMP(dyn->rs.depth_bias.clamp));
 
    bool depth_clip = vk_rasterization_state_depth_clip_enable(&dyn->rs);
