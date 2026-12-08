@@ -313,6 +313,16 @@ fd4vk_CmdWriteTimestamp2(VkCommandBuffer commandBuffer,
 
    const uint32_t avail[2] = { 1, 0 };
    emit_write_after_idle(cmd, pool->bo, QUERY_AVAIL(query), avail, 2);
+
+   /* Multiview: one query per view; the others get 0 */
+   const struct fd4vk_gfx_state *g = &cmd->gfx_state;
+   if (g->rendering && g->view_mask) {
+      for (uint32_t k = 1; k < util_bitcount(g->view_mask); k++) {
+         const uint32_t zero_avail[4] = { 0, 0, 1, 0 };
+         emit_write_after_idle(cmd, pool->bo, QUERY_RESULT(query + k),
+                               zero_avail, 4);
+      }
+   }
 }
 
 VKAPI_ATTR void VKAPI_CALL
