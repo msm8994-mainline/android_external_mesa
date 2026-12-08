@@ -608,6 +608,38 @@ lower_tex_deref(nir_builder *b, nir_tex_instr *tex, void *data)
    return progress;
 }
 
+/* Atomic and coherent image loads (the memory model's OpAtomicLoad and
+ * coherent reads of an image): A4xx reads images through the texture cache,
+ * which a loop polling a value other invocations write never sees change.
+ * Read 32-bit integer texels through the atomic unit instead: an atomic add
+ * of 0 returns the current value. */
+bool
+fd4vk_lower_image_atomic_load(nir_builder *b, nir_intrinsic_instr *intr,
+                              void *data)
+{
+   if (intr->intrinsic != nir_intrinsic_image_deref_load ||
+       !(nir_intrinsic_access(intr) &
+         (ACCESS_ATOMIC | ACCESS_COHERENT | ACCESS_VOLATILE)))
+      return false;
+   nir_alu_type type = nir_intrinsic_dest_type(intr);
+   if (nir_alu_type_get_base_type(type) == nir_type_float ||
+       intr->def.bit_size != 32)
+      return false;
+
+   b->cursor = nir_before_instr(&intr->instr);
+   nir_def *v = nir_image_deref_atomic(
+      b, 32, intr->src[0].ssa, intr->src[1].ssa, intr->src[2].ssa,
+      nir_imm_int(b, 0),
+      .image_dim = nir_intrinsic_image_dim(intr),
+      .image_array = nir_intrinsic_image_array(intr),
+      .format = nir_intrinsic_format(intr),
+      .access = nir_intrinsic_access(intr),
+      .atomic_op = nir_atomic_op_iadd);
+   nir_def *comps[4] = { v, nir_imm_int(b, 0), nir_imm_int(b, 0), nir_imm_int(b, 1) };
+   nir_def_replace(&intr->def, nir_vec(b, comps, intr->def.num_components));
+   return true;
+}
+
 /* gl_DeviceIndex: one GPU, always 0. Lowered before nir_lower_system_values,
  * which does not handle it */
 static bool
@@ -1086,6 +1118,8 @@ fd4vk_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
       }
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_shared,
                nir_address_format_32bit_offset);
+      NIR_PASS(_, nir, nir_shader_intrinsics_pass, fd4vk_lower_image_atomic_load,
+               nir_metadata_control_flow, NULL);
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_device_index,
                nir_metadata_control_flow, NULL);
       NIR_PASS(_, nir, nir_lower_system_values);

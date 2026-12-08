@@ -458,6 +458,10 @@ void fd4vk_image_view_init(struct fd4vk_image_view *view,
 void fd4vk_cmd_occlusion_begin(struct fd4vk_cmd_buffer *cmd, struct fd_bo *bo,
                                uint32_t offset);
 void fd4vk_cmd_split_pass(struct fd4vk_cmd_buffer *cmd);
+struct nir_builder;
+struct nir_intrinsic_instr;
+bool fd4vk_lower_image_atomic_load(struct nir_builder *b,
+                                   struct nir_intrinsic_instr *intr, void *data);
 void fd4vk_cmd_occlusion_end(struct fd4vk_cmd_buffer *cmd, struct fd_bo *bo,
                              uint32_t offset);
 void fd4vk_meta_query_resolve(struct fd4vk_cmd_buffer *cmd, struct fd_bo *src,

@@ -198,6 +198,8 @@ gfx_stage_to_nir(struct fd4vk_device *device, struct fd4vk_pipeline *pipeline,
    }
    if (nir->info.stage == MESA_SHADER_FRAGMENT && pipeline->alpha_to_coverage)
       NIR_PASS(_, nir, lower_alpha_to_coverage, pipeline->raster_samples);
+   NIR_PASS(_, nir, nir_shader_intrinsics_pass, fd4vk_lower_image_atomic_load,
+            nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_device_index,
             nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_lower_system_values);
