@@ -70,26 +70,62 @@ sample_pos(nir_builder *b, nir_def *id, unsigned samples)
    return r;
 }
 
+/* interpolateAtOffset/AtSample, on the input variables: the value where
+ * the pixel's inputs are evaluated plus the offset times its screen space
+ * derivatives (ir3's lowering of smooth inputs needs the 1/w at the pixel
+ * center, which A4XX doesn't provide). With per-sample shading the inputs
+ * are evaluated at the sample (emit_program() switches RB_RENDER_CONTROL2 to
+ * the sample barycentrics), so offsets from the pixel center become offsets
+ * from the sample. */
 static bool
 lower_sample_pos(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
-   unsigned samples = (uintptr_t)data;
+   unsigned samples = (uintptr_t)data & 0xff;
+   bool per_sample = (uintptr_t)data >> 8;
 
    b->cursor = nir_before_instr(&intr->instr);
    switch (intr->intrinsic) {
    case nir_intrinsic_load_sample_pos:
       nir_def_replace(&intr->def, sample_pos(b, nir_load_sample_id(b), samples));
       return true;
-   case nir_intrinsic_load_barycentric_at_sample: {
-      nir_def *off = nir_fadd_imm(b, sample_pos(b, intr->src[0].ssa, samples), -0.5f);
-      nir_def_replace(&intr->def,
-                      nir_load_barycentric_at_offset(b, 32, off,
-                         .interp_mode = nir_intrinsic_interp_mode(intr)));
+   case nir_intrinsic_interp_deref_at_sample:
+   case nir_intrinsic_interp_deref_at_offset: {
+      /* the offset from the pixel center */
+      nir_def *off = intr->intrinsic == nir_intrinsic_interp_deref_at_offset
+                        ? intr->src[1].ssa
+                        : nir_fadd_imm(b, sample_pos(b, intr->src[1].ssa, samples), -0.5f);
+      if (per_sample)
+         off = nir_fsub(b, nir_fadd_imm(b, off, 0.5f),
+                        sample_pos(b, nir_load_sample_id(b), samples));
+      nir_def *v = nir_load_deref(b, nir_src_as_deref(intr->src[0]));
+      off = nir_f2fN(b, off, v->bit_size);
+      b->shader->info.fs.needs_coarse_quad_helper_invocations = true;
+      nir_def *r = nir_ffma(b, nir_channel(b, off, 0), nir_ddx(b, v), v);
+      r = nir_ffma(b, nir_channel(b, off, 1), nir_ddy(b, v), r);
+      nir_def_replace(&intr->def, r);
       return true;
    }
    default:
       return false;
    }
+}
+
+/* Sample-qualified inputs: with per-sample shading the pixel barycentrics
+ * are the sample's (the sample ones have no HLSQ register); the pipeline
+ * then shades per sample */
+static bool
+lower_sample_inputs(nir_shader *nir, struct fd4vk_pipeline *pipeline)
+{
+   bool progress = false;
+   nir_foreach_shader_in_variable(var, nir) {
+      if (var->data.sample) {
+         var->data.sample = false;
+         progress = true;
+      }
+   }
+   if (progress && pipeline->raster_samples > 1)
+      pipeline->per_sample = true;
+   return progress;
 }
 
 /* Alpha to coverage, on the output variables before I/O lowering: the
@@ -205,10 +241,15 @@ gfx_stage_to_nir(struct fd4vk_device *device, struct fd4vk_pipeline *pipeline,
    nir->info.num_images = pipeline->img_count;
    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
 
-   if (nir->info.stage == MESA_SHADER_FRAGMENT)
+   if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+      bool per_sample = pipeline->raster_samples > 1 &&
+                        (pipeline->per_sample || nir->info.fs.uses_sample_shading);
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_sample_pos,
                nir_metadata_control_flow,
-               (void *)(uintptr_t)MAX2(pipeline->raster_samples, 1));
+               (void *)(uintptr_t)(MAX2(pipeline->raster_samples, 1) |
+                                   (per_sample << 8)));
+      NIR_PASS(_, nir, lower_sample_inputs, pipeline);
+   }
 
    struct ir3_shader_nir_options nir_options = { 0 };
    ir3_finalize_nir(compiler, &nir_options, nir);
