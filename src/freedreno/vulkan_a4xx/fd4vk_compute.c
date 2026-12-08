@@ -1640,6 +1640,43 @@ tg4_tex0(const struct fd4vk_descriptor *d)
    return tex0;
 }
 
+/* Gathers of integer textures read them as unorm (or 32-bit float) and the
+ * shader scales the result back (ir3 tg4 fix-up): their border is then the
+ * float one, which an integer border color leaves 0. Fill it with what the
+ * fix-up turns into the integer border. The sampler is taken as the one of
+ * the texture with its index (combined image samplers). */
+static void
+tg4_int_border(uint8_t *entry, const struct fd4vk_sampler *samp,
+               const struct fd4vk_image_view *iv)
+{
+   if (!iv || !vk_border_color_is_int(samp->vk.border_color) ||
+       !util_format_is_pure_integer(iv->format))
+      return;
+
+   const struct util_format_description *desc = util_format_description(iv->format);
+   int c = util_format_get_first_non_void_channel(iv->format);
+   if (c < 0)
+      return;
+   unsigned bits = desc->channel[c].size;
+   VkClearColorValue border = samp->vk.border_color_value;
+   uint16_t *bcolor = (uint16_t *)entry;
+   uint32_t *bcolor32 = (uint32_t *)&bcolor[16];
+
+   for (unsigned j = 0; j < 4; j++) {
+      uint32_t v = border.uint32[j];
+      if (bits == 32) {
+         bcolor32[j] = v;
+         bcolor[j] = 0;
+         continue;
+      }
+      /* 10_10_10_2: alpha has 2 bits */
+      unsigned b = bits == 10 && j == 3 ? 2 : bits;
+      float f = (float)(v & ((1u << b) - 1)) / (float)((1u << b) - 1);
+      bcolor32[j] = fui(f);
+      bcolor[j] = _mesa_float_to_half(f);
+   }
+}
+
 /* Samplers, textures and border colors of a stage, as emit_textures() */
 static void
 emit_textures(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
@@ -1710,9 +1747,13 @@ emit_textures(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
                                       FD4VK_BORDER_SIZE, &bo, &offset);
       if (map) {
          for (uint32_t i = 0; i < num_samp; i++) {
-            if (bound->samp[i])
+            if (bound->samp[i]) {
                memcpy(map + i * FD4VK_BORDER_SIZE, bound->samp[i]->border,
                       FD4VK_BORDER_SIZE);
+               if (pipeline->uses_tg4)
+                  tg4_int_border(map + i * FD4VK_BORDER_SIZE, bound->samp[i],
+                                 i < FD4VK_MAX_TEX ? bound->tex[i].iview : NULL);
+            }
          }
          OUT_PKT0(ring, bcolor_reg, 1);
          OUT_RELOC(ring, bo, offset, 0, 0);
