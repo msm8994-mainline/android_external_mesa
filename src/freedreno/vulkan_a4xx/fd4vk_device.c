@@ -145,6 +145,7 @@ fd4vk_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_descriptor_update_template = true,
       .KHR_maintenance2 = true,
       .KHR_maintenance3 = true,
+      .KHR_buffer_device_address = true,
       .KHR_maintenance4 = true,
       .KHR_multiview = true,
       .KHR_relaxed_block_layout = true,
@@ -245,6 +246,7 @@ fd4vk_get_features(struct vk_features *f)
       .privateData = true,
       .indexTypeUint8 = true,
       .ycbcrImageArrays = true,
+      .bufferDeviceAddress = true,
       .pipelineCreationCacheControl = true,
       .subgroupSizeControl = true,
       .computeFullSubgroups = true,
@@ -621,6 +623,8 @@ fd4vk_CreateDevice(VkPhysicalDevice physicalDevice,
    device->vk.command_buffer_ops = &fd4vk_cmd_buffer_ops;
    simple_mtx_init(&device->meta_lock, mtx_plain);
    simple_mtx_init(&device->submit_lock, mtx_plain);
+   simple_mtx_init(&device->bda_lock, mtx_plain);
+   list_inithead(&device->bda_mems);
    device->pvt_bo = fd_bo_new(device->dev, 0x4000, 0, "vk pvt mem");
    device->vsc_bo = fd_bo_new(device->dev, 0x10000, 0, "vk vsc");
    if (!device->pvt_bo || !device->vsc_bo) {
@@ -757,6 +761,15 @@ fd4vk_AllocateMemory(VkDevice _device,
       return vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
    }
 
+   const VkMemoryAllocateFlagsInfo *flags =
+      vk_find_struct_const(pAllocateInfo->pNext, MEMORY_ALLOCATE_FLAGS_INFO);
+   if (flags && (flags->flags & VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT)) {
+      mem->bda = true;
+      simple_mtx_lock(&device->bda_lock);
+      list_addtail(&mem->bda_link, &device->bda_mems);
+      simple_mtx_unlock(&device->bda_lock);
+   }
+
    *pMem = fd4vk_device_memory_to_handle(mem);
    return VK_SUCCESS;
 }
@@ -844,6 +857,11 @@ fd4vk_FreeMemory(VkDevice _device, VkDeviceMemory _mem,
    if (!mem)
       return;
 
+   if (mem->bda) {
+      simple_mtx_lock(&device->bda_lock);
+      list_del(&mem->bda_link);
+      simple_mtx_unlock(&device->bda_lock);
+   }
    fd_bo_del(mem->bo);
    vk_device_memory_destroy(&device->vk, pAllocator, &mem->vk);
 }
@@ -965,12 +983,15 @@ fd4vk_BindBufferMemory2(VkDevice _device, uint32_t bindInfoCount,
    return VK_SUCCESS;
 }
 
-/* Vulkan 1.2 core entry points of bufferDeviceAddress, which is not exposed:
- * they must resolve, but cannot be called validly */
+/* bufferDeviceAddress: the GPU address (32-bit on A4xx); no capture and
+ * replay */
 VKAPI_ATTR VkDeviceAddress VKAPI_CALL
 fd4vk_GetBufferDeviceAddress(VkDevice device, const VkBufferDeviceAddressInfo *pInfo)
 {
-   return 0;
+   VK_FROM_HANDLE(fd4vk_buffer, buffer, pInfo->buffer);
+   if (!buffer->mem)
+      return 0;
+   return fd_bo_get_iova(buffer->mem->bo) + buffer->offset;
 }
 
 VKAPI_ATTR uint64_t VKAPI_CALL

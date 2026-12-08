@@ -423,6 +423,12 @@ fd4vk_queue_submit(struct vk_queue *vk_queue, struct vk_queue_submit *submit)
          fd4vk_cmd_buffer_emit_ibs(cmd, primary);
       }
 
+      /* Memory shaders reach through buffer device addresses */
+      simple_mtx_lock(&device->bda_lock);
+      list_for_each_entry(struct fd4vk_device_memory, mem, &device->bda_mems, bda_link)
+         fd_ringbuffer_attach_bo(primary, mem->bo);
+      simple_mtx_unlock(&device->bda_lock);
+
       /* Write shader results back to memory before the fence */
       OUT_PKT3(primary, CP_EVENT_WRITE, 1);
       OUT_RING(primary, CACHE_FLUSH);

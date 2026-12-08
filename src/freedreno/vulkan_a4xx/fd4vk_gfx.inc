@@ -210,6 +210,9 @@ gfx_stage_to_nir(struct fd4vk_device *device, struct fd4vk_pipeline *pipeline,
     * indexed arrays into the const file instead of ldg loads */
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo | nir_var_mem_ubo,
             nir_address_format_32bit_index_offset);
+   /* PhysicalStorageBuffer pointers (bufferDeviceAddress) */
+   NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
+            nir_address_format_64bit_global);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_descriptor_intrin,
             nir_metadata_control_flow, pipeline);
    NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,

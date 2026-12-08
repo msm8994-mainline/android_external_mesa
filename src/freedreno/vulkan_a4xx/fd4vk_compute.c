@@ -1007,6 +1007,9 @@ fd4vk_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
       NIR_PASS(_, nir, nir_lower_explicit_io,
                nir_var_mem_ssbo | nir_var_mem_ubo,
                nir_address_format_32bit_index_offset);
+      /* PhysicalStorageBuffer pointers (bufferDeviceAddress) */
+      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_global,
+               nir_address_format_64bit_global);
       NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_descriptor_intrin,
                nir_metadata_control_flow, pipeline);
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_push_const,

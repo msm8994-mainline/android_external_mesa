@@ -98,6 +98,9 @@ struct fd4vk_device {
     * submit_lock */
    struct fd_pipe *pipe;
    simple_mtx_t submit_lock;
+   /* Memory allocated for buffer device addresses */
+   simple_mtx_t bda_lock;
+   struct list_head bda_mems;
    struct fd4vk_queue queues[FD4VK_QUEUE_COUNT];
    uint32_t queue_count;
 
@@ -133,6 +136,10 @@ struct fd4vk_device_memory {
    struct vk_device_memory vk;
    struct fd_bo *bo;
    void *map;
+   /* VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT: shaders may reach it through
+    * addresses, so every submit references it (fd4vk_device::bda_mems) */
+   bool bda;
+   struct list_head bda_link;
 };
 
 struct fd4vk_buffer {
