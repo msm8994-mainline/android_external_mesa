@@ -113,6 +113,8 @@ struct fd4vk_pipeline {
 
    /* Graphics */
    bool is_graphics;
+   /* viewMask the pipeline renders with */
+   uint32_t view_mask;
    struct ir3_shader *vs_shader, *fs_shader;
    struct ir3_shader_variant *vs, *fs;
    struct vk_dynamic_graphics_state dyn;

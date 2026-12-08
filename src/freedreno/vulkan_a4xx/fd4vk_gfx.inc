@@ -46,11 +46,15 @@ gras_sc_msaa(uint32_t m)
 static bool
 lower_view_index(nir_builder *b, nir_intrinsic_instr *intr, void *data)
 {
+   const struct fd4vk_pipeline *pipeline = data;
    if (intr->intrinsic != nir_intrinsic_load_view_index)
       return false;
    b->cursor = nir_before_instr(&intr->instr);
+   /* Without multiview it is 0 */
    nir_def_replace(&intr->def,
-                   nir_load_const_ir3(b, 1, 32, nir_imm_int(b, 0), .base = 0));
+                   pipeline->view_mask
+                      ? nir_load_const_ir3(b, 1, 32, nir_imm_int(b, 0), .base = 0)
+                      : nir_imm_int(b, 0));
    return true;
 }
 
@@ -198,7 +202,7 @@ gfx_stage_to_nir(struct fd4vk_device *device, struct fd4vk_pipeline *pipeline,
             nir_metadata_control_flow, NULL);
    NIR_PASS(_, nir, nir_lower_system_values);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_view_index,
-            nir_metadata_control_flow, NULL);
+            nir_metadata_control_flow, pipeline);
    NIR_PASS(_, nir, nir_shader_intrinsics_pass, lower_subgroup_trivial,
             nir_metadata_control_flow, NULL);
    /* Before the descriptor lowering: the casts from load_vulkan_descriptor
@@ -389,9 +393,11 @@ fd4vk_CreateGraphicsPipelines(VkDevice _device, VkPipelineCache cache,
       struct vk_graphics_pipeline_state state = { 0 };
       result = vk_graphics_pipeline_state_fill(&device->vk, &state, ci, NULL,
                                                0, &all, NULL, 0, NULL);
-      if (result == VK_SUCCESS)
+      if (result == VK_SUCCESS) {
+         pipeline->view_mask = state.rp ? state.rp->view_mask : 0;
          result = gfx_pipeline_compile(device, pipeline, layout, vs, fs,
                                        ci->pMultisampleState);
+      }
       if (result != VK_SUCCESS) {
          fd4vk_DestroyPipeline(_device, fd4vk_pipeline_to_handle(pipeline),
                                pAllocator);
