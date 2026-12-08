@@ -620,6 +620,39 @@ fd4vk_GetImageMemoryRequirements2(VkDevice _device,
    }
 }
 
+/* maintenance4: the requirements of an image not created yet, from a
+ * temporary one */
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_GetDeviceImageMemoryRequirements(VkDevice _device,
+                                       const VkDeviceImageMemoryRequirements *pInfo,
+                                       VkMemoryRequirements2 *pMemoryRequirements)
+{
+   VkImage image;
+   if (fd4vk_CreateImage(_device, pInfo->pCreateInfo, NULL, &image) != VK_SUCCESS) {
+      pMemoryRequirements->memoryRequirements = (VkMemoryRequirements) { 0 };
+      return;
+   }
+   const VkImagePlaneMemoryRequirementsInfo plane = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_PLANE_MEMORY_REQUIREMENTS_INFO,
+      .planeAspect = pInfo->planeAspect,
+   };
+   const VkImageMemoryRequirementsInfo2 info = {
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2,
+      .pNext = (pInfo->pCreateInfo->flags & VK_IMAGE_CREATE_DISJOINT_BIT) ? &plane : NULL,
+      .image = image,
+   };
+   fd4vk_GetImageMemoryRequirements2(_device, &info, pMemoryRequirements);
+   fd4vk_DestroyImage(_device, image, NULL);
+}
+
+VKAPI_ATTR void VKAPI_CALL
+fd4vk_GetDeviceImageSparseMemoryRequirements(
+   VkDevice device, const VkDeviceImageMemoryRequirements *pInfo,
+   uint32_t *pCount, VkSparseImageMemoryRequirements2 *pReqs)
+{
+   *pCount = 0;
+}
+
 VKAPI_ATTR void VKAPI_CALL
 fd4vk_GetImageSparseMemoryRequirements2(
    VkDevice device, const VkImageSparseMemoryRequirementsInfo2 *pInfo,

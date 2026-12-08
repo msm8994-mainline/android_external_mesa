@@ -145,6 +145,7 @@ fd4vk_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_descriptor_update_template = true,
       .KHR_maintenance2 = true,
       .KHR_maintenance3 = true,
+      .KHR_maintenance4 = true,
       .KHR_multiview = true,
       .KHR_relaxed_block_layout = true,
       .KHR_sampler_ycbcr_conversion = true,
@@ -241,6 +242,9 @@ fd4vk_get_features(struct vk_features *f)
       .privateData = true,
       .indexTypeUint8 = true,
       .ycbcrImageArrays = true,
+
+      /* Vulkan 1.3 */
+      .maintenance4 = true,
    };
 }
 
@@ -357,6 +361,9 @@ fd4vk_get_properties(struct fd4vk_physical_device *pdev,
       .protectedNoFault = false,
       .maxPerSetDescriptors = 1024,
       .maxMemoryAllocationSize = 1ull << 31,
+
+      /* Vulkan 1.3 */
+      .maxBufferSize = 1ull << 31,
 
       /* Vulkan 1.2 */
       .driverID = VK_DRIVER_ID_MESA_TURNIP,
