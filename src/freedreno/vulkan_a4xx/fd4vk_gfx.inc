@@ -2842,11 +2842,17 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
    if (!g->area.extent.width || !g->area.extent.height || !gfx_meta_get(cmd))
       goto out;
 
+   /* Multisampled GMEM stores and resolves copy nothing at all when the
+    * scissor starts on an odd pixel: they start at the even pixel before
+    * the render area then, the attachments are loaded for it, and the
+    * resolves (which would write the extra pixel) run as draws */
+   const bool odd_area = g->msaa && ((g->area.offset.x | g->area.offset.y) & 1);
+
    /* Resolves the copy engine cannot do run as draws after the pass, from
     * the samples stored raw */
    for (unsigned i = 0; i < g->color_count; i++) {
       if (g->color[i].view && g->color[i].resolve &&
-          needs_shader_resolve(&g->color[i])) {
+          (odd_area || needs_shader_resolve(&g->color[i]))) {
          sres_ms[sres_count] = g->color[i].view;
          sres_dst[sres_count++] = g->color[i].resolve;
          g->color[i].store = VK_ATTACHMENT_STORE_OP_STORE;
@@ -3135,11 +3141,13 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
 
          /* Loads */
          for (unsigned i = 0; i < g->color_count; i++) {
-            if (g->color[i].view && g->color[i].load == VK_ATTACHMENT_LOAD_OP_LOAD)
+            if (g->color[i].view &&
+                (g->color[i].load == VK_ATTACHMENT_LOAD_OP_LOAD ||
+                 (odd_area && g->color[i].store == VK_ATTACHMENT_STORE_OP_STORE)))
                emit_gmem_restore(cmd, ring, &g->color[i], gmem.bin_w, fb_w,
                                  fb_h, tile);
          }
-         if (zs_restore)
+         if (zs_restore || (odd_area && zs_store))
             emit_gmem_restore(cmd, ring, &g->zs, gmem.bin_w, fb_w, fb_h, tile);
 
          /* Clears, over the render area */
@@ -3212,6 +3220,11 @@ fd4vk_CmdEndRendering(VkCommandBuffer commandBuffer)
             goto out;
 
          /* Stores */
+         if (odd_area) {
+            OUT_PKT0(ring, REG_A4XX_GRAS_SC_SCREEN_SCISSOR_TL, 1);
+            OUT_RING(ring, A4XX_GRAS_SC_SCREEN_SCISSOR_TL_X(MAX2(x1, g->area.offset.x) & ~1u) |
+                              A4XX_GRAS_SC_SCREEN_SCISSOR_TL_Y(MAX2(y1, g->area.offset.y) & ~1u));
+         }
          OUT_PKT0(ring, REG_A4XX_RB_DEPTH_CONTROL, 1);
          OUT_RING(ring, A4XX_RB_DEPTH_CONTROL_ZFUNC(FUNC_NEVER));
          OUT_PKT0(ring, REG_A4XX_RB_STENCIL_CONTROL, 2);
