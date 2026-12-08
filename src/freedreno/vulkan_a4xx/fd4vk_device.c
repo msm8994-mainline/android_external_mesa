@@ -146,6 +146,7 @@ fd4vk_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_maintenance2 = true,
       .KHR_maintenance3 = true,
       .KHR_buffer_device_address = true,
+      .EXT_shader_demote_to_helper_invocation = true,
       .KHR_maintenance4 = true,
       .KHR_multiview = true,
       .KHR_relaxed_block_layout = true,
@@ -247,6 +248,9 @@ fd4vk_get_features(struct vk_features *f)
       .indexTypeUint8 = true,
       .ycbcrImageArrays = true,
       .bufferDeviceAddress = true,
+      /* ir3 encodes demote as kill, which leaves the quad's other
+       * invocations running for derivatives */
+      .shaderDemoteToHelperInvocation = true,
       .pipelineCreationCacheControl = true,
       .subgroupSizeControl = true,
       .computeFullSubgroups = true,
