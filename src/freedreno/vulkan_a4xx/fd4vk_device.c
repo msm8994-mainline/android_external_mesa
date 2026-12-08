@@ -147,6 +147,7 @@ fd4vk_get_device_extensions(struct vk_device_extension_table *ext)
       .KHR_maintenance3 = true,
       .KHR_buffer_device_address = true,
       .EXT_shader_demote_to_helper_invocation = true,
+      .KHR_vulkan_memory_model = true,
       .KHR_maintenance4 = true,
       .KHR_multiview = true,
       .KHR_relaxed_block_layout = true,
@@ -251,6 +252,9 @@ fd4vk_get_features(struct vk_features *f)
       /* ir3 encodes demote as kill, which leaves the quad's other
        * invocations running for derivatives */
       .shaderDemoteToHelperInvocation = true,
+      /* SPIR-V scopes and semantics; ir3 orders memory with its barriers */
+      .vulkanMemoryModel = true,
+      .vulkanMemoryModelDeviceScope = true,
       .pipelineCreationCacheControl = true,
       .subgroupSizeControl = true,
       .computeFullSubgroups = true,
