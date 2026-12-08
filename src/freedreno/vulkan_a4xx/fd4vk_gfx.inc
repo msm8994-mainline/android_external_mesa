@@ -2354,6 +2354,8 @@ emit_gmem_clear(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
       if (!g->color[i].view)
          continue;
       mrts[i].format = g->color[i].format;
+      /* as the tile's RB_MRT_BUF_INFO: sRGB attachments encode */
+      mrts[i].decode_srgb = true;
       if (cmask & (1 << i)) {
          comps |= 0xf << (4 * i);
          clear_color_raw(g->color[i].format, &colors[i], &push[8 + 4 * i]);
