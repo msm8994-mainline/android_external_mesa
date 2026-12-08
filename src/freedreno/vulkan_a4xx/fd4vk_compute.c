@@ -101,6 +101,9 @@ struct fd4vk_pipeline {
    bool per_sample;
    uint32_t raster_samples;
    bool alpha_to_coverage;
+   /* VS + FS consts past the 512 vec4 const file: variants with
+    * ir3's safe constlen (256 each) */
+   bool safe_constlen;
    uint32_t set_count;
    /* First const register (vec4) of the push constants */
    uint32_t push_base_vec4, push_size_vec4;

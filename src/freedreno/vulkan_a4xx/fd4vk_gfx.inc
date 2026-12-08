@@ -268,6 +268,14 @@ empty_fs(struct fd4vk_device *device)
    return b.shader;
 }
 
+/* VS and FS share the 128 units (of 4 vec4) of the const file */
+static bool
+gfx_constlen_fits(const struct ir3_shader_variant *vs,
+                  const struct ir3_shader_variant *fs)
+{
+   return DIV_ROUND_UP(vs->constlen, 4) + DIV_ROUND_UP(fs->constlen, 4) <= 128;
+}
+
 static struct ir3_shader_variant *
 gfx_variant(struct fd4vk_device *device, struct ir3_shader *shader,
             const struct ir3_shader_key *key)
@@ -318,11 +326,19 @@ gfx_pipeline_compile(struct fd4vk_device *device,
    pipeline->vs_shader = ir3_shader_from_nir(compiler, vs, &options, NULL);
    pipeline->fs_shader = ir3_shader_from_nir(compiler, fs, &options, NULL);
 
-   const struct ir3_shader_key key = { 0 };
+   struct ir3_shader_key key = { 0 };
    pipeline->vs = gfx_variant(device, pipeline->vs_shader, &key);
    pipeline->fs = gfx_variant(device, pipeline->fs_shader, &key);
    if (!pipeline->vs || !pipeline->fs)
       return vk_error(device, VK_ERROR_UNKNOWN);
+   if (!gfx_constlen_fits(pipeline->vs, pipeline->fs)) {
+      key.safe_constlen = true;
+      pipeline->safe_constlen = true;
+      pipeline->vs = gfx_variant(device, pipeline->vs_shader, &key);
+      pipeline->fs = gfx_variant(device, pipeline->fs_shader, &key);
+      if (!pipeline->vs || !pipeline->fs)
+         return vk_error(device, VK_ERROR_UNKNOWN);
+   }
 
    pipeline->uses_tg4 = pipeline->vs->tg4.count || pipeline->fs->tg4.count;
    pipeline->is_graphics = true;
@@ -487,7 +503,11 @@ emit_program_impl(struct fd_ringbuffer *ring, const struct ir3_shader_variant *v
       else
          instrlen[VS] = instrlen[FS] = 0;
    }
-   constlen[VS] = 66;
+   /* Const file split in units of 4 vec4: the blob's 66/62, unless a
+    * shader needs more (ir3 may use up to 512 vec4 per stage) */
+   uint32_t vs_units = DIV_ROUND_UP(vs->constlen, 4);
+   uint32_t fs_units = DIV_ROUND_UP(fs->constlen, 4);
+   constlen[VS] = vs_units <= 66 && fs_units <= 62 ? 66 : MIN2(vs_units, 128);
    constlen[FS] = 128 - constlen[VS];
    instroff[VS] = 0;
    constoff[VS] = 0;
@@ -1548,6 +1568,7 @@ gfx_variants(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline,
 
    struct ir3_shader_key key = {
       .has_per_samp = true, .vastc_srgb = astc, .fastc_srgb = astc,
+      .safe_constlen = pipeline->safe_constlen,
    };
    for (uint32_t i = 0; pipeline->uses_tg4 && i < MIN2(pipeline->tex_count, 16); i++) {
       const struct fd4vk_descriptor *d = &bound.tex[i];
@@ -1558,6 +1579,11 @@ gfx_variants(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline,
    }
    *vp = gfx_variant(cmd->device, pipeline->vs_shader, &key);
    *fp = gfx_variant(cmd->device, pipeline->fs_shader, &key);
+   if (*vp && *fp && !key.safe_constlen && !gfx_constlen_fits(*vp, *fp)) {
+      key.safe_constlen = true;
+      *vp = gfx_variant(cmd->device, pipeline->vs_shader, &key);
+      *fp = gfx_variant(cmd->device, pipeline->fs_shader, &key);
+   }
    return *vp && *fp;
 }
 
