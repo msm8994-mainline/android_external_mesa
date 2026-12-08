@@ -595,6 +595,10 @@ fd4vk_CreateDevice(VkPhysicalDevice physicalDevice,
       result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       goto fail_device;
    }
+   /* Without the VSC pipe buffers every tile is rendered unbinned */
+   device->vsc_pipe_bo = fd_bo_new(device->dev, FD4VK_VSC_PIPE_OFFSET(8),
+                                   0, "vk vsc pipes");
+   device->no_binning = !device->vsc_pipe_bo;
 
    device->pipe = fd_pipe_new(device->dev, FD_PIPE_3D);
    if (!device->pipe) {
@@ -630,6 +634,8 @@ fail_device:
       fd_bo_del(device->pvt_bo);
    if (device->vsc_bo)
       fd_bo_del(device->vsc_bo);
+   if (device->vsc_pipe_bo)
+      fd_bo_del(device->vsc_pipe_bo);
    simple_mtx_destroy(&device->meta_lock);
    simple_mtx_destroy(&device->submit_lock);
    vk_device_finish(&device->vk);
@@ -654,6 +660,8 @@ fd4vk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    fd4vk_meta_finish(device);
    fd_bo_del(device->pvt_bo);
    fd_bo_del(device->vsc_bo);
+   if (device->vsc_pipe_bo)
+      fd_bo_del(device->vsc_pipe_bo);
    fd_pipe_del(device->pipe);
    simple_mtx_destroy(&device->meta_lock);
    simple_mtx_destroy(&device->submit_lock);

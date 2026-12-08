@@ -143,7 +143,10 @@ fd4vk_cs_free(struct fd4vk_cmd_buffer *cmd)
    fd4vk_upload_free(cmd);
    fd4vk_chunks_free(cmd, &cmd->chunks);
    fd4vk_chunks_free(cmd, &cmd->gfx_state.pass_chunks);
+   fd4vk_chunks_free(cmd, &cmd->gfx_state.bin_chunks);
    fd4vk_chunks_free(cmd, &cmd->retired_chunks);
+   util_dynarray_clear(&cmd->gfx_state.bin_patches);
+   cmd->gfx_state.bin_ring = NULL;
    cmd->ring = NULL;
    cmd->cur_chunks = &cmd->chunks;
    cmd->gfx_state.rendering = false;
@@ -197,6 +200,8 @@ fd4vk_cmd_buffer_create(struct vk_command_pool *pool,
    list_inithead(&cmd->chunks);
    list_inithead(&cmd->upload_bos);
    list_inithead(&cmd->gfx_state.pass_chunks);
+   list_inithead(&cmd->gfx_state.bin_chunks);
+   util_dynarray_init(&cmd->gfx_state.bin_patches, NULL);
    list_inithead(&cmd->retired_chunks);
    cmd->cur_chunks = &cmd->chunks;
 
@@ -222,6 +227,7 @@ fd4vk_cmd_buffer_destroy(struct vk_command_buffer *vk_cmd)
       container_of(vk_cmd, struct fd4vk_cmd_buffer, vk);
 
    fd4vk_cs_free(cmd);
+   util_dynarray_fini(&cmd->gfx_state.bin_patches);
    vk_command_buffer_finish(&cmd->vk);
    vk_free(&cmd->vk.pool->alloc, cmd);
 }

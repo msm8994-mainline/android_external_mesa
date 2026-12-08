@@ -26,6 +26,7 @@
 #include "vk_ycbcr_conversion.h"
 
 #include "util/list.h"
+#include "util/u_dynarray.h"
 #include "util/simple_mtx.h"
 
 #include "drm/freedreno_drmif.h"
@@ -45,6 +46,11 @@
 #define FD4VK_MAX_PUSH_CONSTANTS 256
 
 #define FD4VK_MAX_RTS 8
+
+/* Binning: the size words of the 8 VSC pipes, then each pipe's visibility
+ * stream (as the A4xx GL driver's vsc_size_mem and vsc_pipe_bo[]) */
+#define FD4VK_VSC_PIPE_SIZE 0x40000
+#define FD4VK_VSC_PIPE_OFFSET(p) (0x1000 + (p) * FD4VK_VSC_PIPE_SIZE)
 
 struct ir3_compiler;
 struct fd4vk_pipeline;
@@ -103,6 +109,9 @@ struct fd4vk_device {
    /* Shader private memory (VS, FS) and VSC buffers, as fd4_context */
    struct fd_bo *pvt_bo;
    struct fd_bo *vsc_bo;
+   /* VSC buffers of binned passes, NULL if their allocation failed */
+   struct fd_bo *vsc_pipe_bo;
+   bool no_binning;
 
    /* Internal graphics pipelines for render pass loads and clears */
    VkDescriptorSetLayout gfx_meta_set_layout;
@@ -241,6 +250,32 @@ struct fd4vk_attachment {
    struct fd4vk_image_view *resolve;
 };
 
+/* Why a render pass was or wasn't binned */
+enum fd4vk_bin_reason {
+   FD4VK_BIN_BINNED,
+   FD4VK_BIN_NOBIN,
+   FD4VK_BIN_MULTIVIEW,
+   FD4VK_BIN_MSAA,
+   FD4VK_BIN_QUERY,
+   FD4VK_BIN_RECT,
+   FD4VK_BIN_INDIRECT,
+   FD4VK_BIN_VS_WRITES,
+   FD4VK_BIN_NO_VARIANT,
+   FD4VK_BIN_TOO_MANY_DRAWS,
+   FD4VK_BIN_NO_DRAWS,
+   FD4VK_BIN_FEW_BINS,
+   FD4VK_BIN_AREA_OFFSET,
+   FD4VK_BIN_PIPE_LIMITS,
+   FD4VK_BIN_OOM,
+   FD4VK_BIN_REASON_COUNT,
+};
+
+/* A draw initiator of a render pass, made USE_VISIBILITY if it is binned */
+struct fd4vk_bin_patch {
+   uint32_t *dw;
+   uint32_t initiator;
+};
+
 /* Graphics state of a command buffer */
 struct fd4vk_gfx_state {
    struct vk_vertex_input_state vi;
@@ -271,6 +306,16 @@ struct fd4vk_gfx_state {
    /* Command stream of the pass, replayed for every tile */
    struct list_head pass_chunks;
    struct fd_ringbuffer *main_ring;
+
+   /* Binning: the pass's draws for the binning pass, and the draw
+    * initiators of the pass to switch to USE_VISIBILITY; bin_ok is
+    * cleared by anything the binning stream doesn't reproduce */
+   bool bin_ok;
+   enum fd4vk_bin_reason bin_reason; /* the first that cleared bin_ok */
+   uint32_t bin_draws;
+   struct list_head bin_chunks;
+   struct fd_ringbuffer *bin_ring;
+   struct util_dynarray bin_patches; /* fd4vk_bin_patch */
 
    /* Occlusion samples of the pass: sample k of tile t is at
     * the tile's base (CP_SCRATCH_REG4) + k * 128 */

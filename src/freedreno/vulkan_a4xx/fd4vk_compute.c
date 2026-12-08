@@ -105,6 +105,8 @@ struct fd4vk_pipeline {
    /* First const register (vec4) of the push constants */
    uint32_t push_base_vec4, push_size_vec4;
    bool has_push;
+   /* the VS stores to memory: not run again for binning */
+   bool vs_writes_memory;
 
    /* Graphics */
    bool is_graphics;
