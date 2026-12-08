@@ -434,6 +434,10 @@ fd4vk_plane_layout(struct fd4vk_image *image, struct fdl_layout *l,
    memset(l, 0, sizeof(*l));
    if (image->vk.samples > 1 && !vk_format_is_depth_or_stencil(image->vk.format))
       format = fd4vk_ms_format(format);
+   /* Multisampled D16 is kept as Z24X8: GMEM stores of 16-bit samples hang
+    * with 4x colour attachments in the pass */
+   if (image->vk.samples > 1 && format == PIPE_FORMAT_Z16_UNORM)
+      format = PIPE_FORMAT_Z24X8_UNORM;
    l->format = format;
    l->width0 = width;
    l->height0 = height;
@@ -812,6 +816,9 @@ view_init_plane(struct fd4vk_image_view *view, struct fd4vk_image *image,
             aspects == VK_IMAGE_ASPECT_STENCIL_BIT
          ? fd4vk_pipe_format(image->vk.format, aspects)
          : fd4vk_pipe_format(vk_format, aspects);
+   /* Multisampled D16 is kept as Z24X8 (see the layouts) */
+   if (format == PIPE_FORMAT_Z16_UNORM && image->layout.format == PIPE_FORMAT_Z24X8_UNORM)
+      format = PIPE_FORMAT_Z24X8_UNORM;
    const struct fdl_layout *l = fd4vk_image_plane_layout(image, plane);
    const uint32_t width0 =
       vk_format_get_plane_width(image->vk.format, plane, image->vk.extent.width);
