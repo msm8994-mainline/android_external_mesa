@@ -179,6 +179,7 @@ fd4vk_get_device_extensions(struct vk_device_extension_table *ext)
       .EXT_private_data = true,
       .EXT_pipeline_creation_cache_control = true,
       .EXT_subgroup_size_control = true,
+      .KHR_shader_integer_dot_product = true,
       /* Others */
       .KHR_index_type_uint8 = true,
       .EXT_index_type_uint8 = true,
@@ -247,6 +248,9 @@ fd4vk_get_features(struct vk_features *f)
       .pipelineCreationCacheControl = true,
       .subgroupSizeControl = true,
       .computeFullSubgroups = true,
+      /* lowered to integer ALU by spirv_to_nir (no dot instructions on
+       * A4xx), none of them accelerated */
+      .shaderIntegerDotProduct = true,
 
       /* Vulkan 1.3 */
       .maintenance4 = true,
