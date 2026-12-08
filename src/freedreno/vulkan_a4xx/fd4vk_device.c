@@ -178,6 +178,7 @@ fd4vk_get_device_extensions(struct vk_device_extension_table *ext)
       .EXT_extended_dynamic_state2 = true,
       .EXT_private_data = true,
       .EXT_pipeline_creation_cache_control = true,
+      .EXT_subgroup_size_control = true,
       /* Others */
       .KHR_index_type_uint8 = true,
       .EXT_index_type_uint8 = true,
@@ -244,6 +245,8 @@ fd4vk_get_features(struct vk_features *f)
       .indexTypeUint8 = true,
       .ycbcrImageArrays = true,
       .pipelineCreationCacheControl = true,
+      .subgroupSizeControl = true,
+      .computeFullSubgroups = true,
 
       /* Vulkan 1.3 */
       .maintenance4 = true,
@@ -366,6 +369,11 @@ fd4vk_get_properties(struct fd4vk_physical_device *pdev,
 
       /* Vulkan 1.3 */
       .maxBufferSize = 1ull << 31,
+      /* subgroups are one invocation wide, in every stage */
+      .minSubgroupSize = 1,
+      .maxSubgroupSize = 1,
+      .maxComputeWorkgroupSubgroups = 128,
+      .requiredSubgroupSizeStages = VK_SHADER_STAGE_COMPUTE_BIT,
 
       /* Vulkan 1.2 */
       .driverID = VK_DRIVER_ID_MESA_TURNIP,
