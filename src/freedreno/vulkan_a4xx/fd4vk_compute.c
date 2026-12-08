@@ -2472,8 +2472,9 @@ fd4vk_CmdClearDepthStencilImage(VkCommandBuffer commandBuffer, VkImage _image,
       } else {
          /* Z24S8: depth in the low 24 bits, stencil in the top byte */
          if (aspects & VK_IMAGE_ASPECT_DEPTH_BIT) {
+            /* in double: 0xffffff + 0.5 rounds up to 2^24 as a float */
             pattern[0] |= (uint32_t)(CLAMP(value->depth, 0.0f, 1.0f) *
-                                     0xffffff + 0.5f);
+                                     (double)0xffffff + 0.5);
             mask[0] |= 0x00ffffff;
          }
          if (aspects & VK_IMAGE_ASPECT_STENCIL_BIT) {
