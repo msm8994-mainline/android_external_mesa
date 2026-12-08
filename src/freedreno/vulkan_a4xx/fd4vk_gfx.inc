@@ -2514,7 +2514,11 @@ emit_gmem_clear(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
                         A4XX_RB_STENCILREFMASK_BF_STENCILWRITEMASK(0xff));
    }
 
-   emit_rect(cmd, ring, pipeline, push, fb_w, fb_h, rect, depth);
+   /* The rect's z is the depth clear value only when depth is cleared: a
+    * clear value the pass does not use may be outside [0, 1], and the rect
+    * would be clipped away */
+   emit_rect(cmd, ring, pipeline, push, fb_w, fb_h, rect,
+             (zs & VK_IMAGE_ASPECT_DEPTH_BIT) ? depth : 0.0f);
 }
 
 /* Load an attachment from memory into GMEM for the tile, as
