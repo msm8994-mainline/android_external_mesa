@@ -863,12 +863,51 @@ lower_push_constant(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    return true;
 }
 
+/* Private memory for a variant that spills, as the blob sizes it
+ * (A4xContext::ValidateComputeShaderPrivateMem): per fiber in 512-byte
+ * steps, up to 1024 fibers per SP, the hardware stack after them, and 4
+ * SPs; SP_xS_PVT_MEM_PARAM holds the per-fiber size >> 9, the per-SP size
+ * >> 11 (where the stack starts) and the stack size */
+static bool
+fd4vk_pvt_reserve(struct fd4vk_device *device, const struct ir3_shader_variant *v)
+{
+   unsigned stage = v->type == MESA_SHADER_VERTEX ? 0 :
+                    v->type == MESA_SHADER_FRAGMENT ? 1 : 2;
+   uint32_t per_fiber = align(v->pvtmem_size, 512);
+   if (!per_fiber)
+      return true;
+
+   simple_mtx_lock(&device->pvt_lock);
+   struct fd4vk_pvt *pvt = &device->pvt[stage];
+   bool ok = true;
+   if (per_fiber > pvt->per_fiber) {
+      const uint32_t fibers = 1024, sps = 4, stack = 8;
+      uint32_t per_sp = per_fiber * fibers;
+      uint32_t stride = align(per_sp + (stack << 8), 4096);
+      struct fd_bo *bo = fd_bo_new(device->dev, stride * sps, 0, "vk pvtmem");
+      if (bo) {
+         if (pvt->bo)
+            util_dynarray_append(&device->pvt_old, struct fd_bo *, pvt->bo);
+         pvt->bo = bo;
+         pvt->per_fiber = per_fiber;
+         pvt->param = (per_fiber >> 9) | ((per_sp >> 11) << 8) | (stack << 24);
+         pvt->size = stride >> 12;
+      } else {
+         ok = false;
+      }
+   }
+   simple_mtx_unlock(&device->pvt_lock);
+   return ok;
+}
+
 /* Put a variant's binary in a buffer object (v->bo), once */
 static bool
 fd4vk_variant_upload(struct fd4vk_device *device, struct ir3_shader_variant *v)
 {
    if (v->bo)
       return true;
+   if (!fd4vk_pvt_reserve(device, v))
+      return false;
    /* Slack after the constant data: const loads go in groups of 4 vec4s,
     * and reading them straight from here needs no copy */
    const uint32_t slack = 1024;
@@ -1320,9 +1359,20 @@ emit_restore(struct fd_ringbuffer *ring)
 
 /* As cs_program_emit() in fd4_compute.c */
 static void
-emit_cs_program(struct fd_ringbuffer *ring, const struct ir3_shader_variant *v)
+emit_cs_program(struct fd_ringbuffer *ring, struct fd4vk_device *device,
+                const struct ir3_shader_variant *v)
 {
    const struct ir3_info *i = &v->info;
+
+   if (v->pvtmem_size) {
+      simple_mtx_lock(&device->pvt_lock);
+      struct fd4vk_pvt pvt = device->pvt[2];
+      simple_mtx_unlock(&device->pvt_lock);
+      OUT_PKT0(ring, REG_A4XX_SP_CS_PVT_MEM_PARAM, 3);
+      OUT_RING(ring, pvt.param);
+      OUT_RELOC(ring, pvt.bo, 0, 0, 0);
+      OUT_RING(ring, pvt.size);
+   }
    enum a3xx_threadsize thrsz = i->double_threadsize ? FOUR_QUADS : TWO_QUADS;
 
    OUT_PKT0(ring, REG_A4XX_SP_SP_CTRL_REG, 1);
@@ -2059,7 +2109,7 @@ emit_dispatch_full(struct fd4vk_cmd_buffer *cmd, struct fd4vk_pipeline *pipeline
       cmd->restored = true;
    }
 
-   emit_cs_program(ring, v);
+   emit_cs_program(ring, cmd->device, v);
 
    emit_textures(cmd, ring, SB4_CS_TEX, REG_A4XX_TPL1_TP_CS_BORDER_COLOR_BASE_ADDR,
                  v, pipeline, bound);

@@ -1276,6 +1276,22 @@ emit_draw_state(struct fd4vk_cmd_buffer *cmd, struct fd_ringbuffer *ring,
 
    emit_program_impl(ring, vp, fp, nr, mrts, false, g->msaa,
                      !binning && pipeline->per_sample, binning);
+   if (vp->pvtmem_size || (!binning && fp->pvtmem_size)) {
+      struct fd4vk_device *device = cmd->device;
+      simple_mtx_lock(&device->pvt_lock);
+      struct fd4vk_pvt pvs = device->pvt[0], pfs = device->pvt[1];
+      simple_mtx_unlock(&device->pvt_lock);
+      if (vp->pvtmem_size) {
+         OUT_PKT0(ring, REG_A4XX_SP_VS_PVT_MEM_PARAM, 2);
+         OUT_RING(ring, pvs.param);
+         OUT_RELOC(ring, pvs.bo, 0, 0, 0);
+      }
+      if (!binning && fp->pvtmem_size) {
+         OUT_PKT0(ring, REG_A4XX_SP_FS_PVT_MEM_PARAM, 2);
+         OUT_RING(ring, pfs.param);
+         OUT_RELOC(ring, pfs.bo, 0, 0, 0);
+      }
+   }
    emit_vertex_bufs(cmd, ring, vp);
 
    if (!binning) {

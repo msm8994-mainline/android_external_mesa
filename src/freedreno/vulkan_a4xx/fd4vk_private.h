@@ -117,6 +117,17 @@ struct fd4vk_device {
 
    /* Shader private memory (VS, FS) and VSC buffers, as fd4_context */
    struct fd_bo *pvt_bo;
+   /* Private memory of shaders that spill (ldp/stp), per stage (VS, FS,
+    * CS): grown to the largest per-fiber size uploaded so far; replaced
+    * buffers stay until the device goes, for recorded command buffers */
+   struct fd4vk_pvt {
+      struct fd_bo *bo;
+      uint32_t per_fiber;
+      uint32_t param; /* SP_xS_PVT_MEM_PARAM */
+      uint32_t size;  /* SP_CS_PVT_MEM_SIZE */
+   } pvt[3];
+   simple_mtx_t pvt_lock;
+   struct util_dynarray pvt_old; /* struct fd_bo * */
    /* Shader binaries, suballocated from shared mapped blocks */
    struct fd_bo_heap *shader_heap;
    struct fd_bo *vsc_bo;

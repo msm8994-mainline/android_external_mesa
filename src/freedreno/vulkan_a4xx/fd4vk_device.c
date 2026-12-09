@@ -514,6 +514,10 @@ fd4vk_physical_device_try_create(struct vk_instance *vk_instance,
       return VK_ERROR_INCOMPATIBLE_DRIVER;
    }
 
+   /* Spilling and large temporaries go to private memory (ldp/stp), which
+    * fd4vk sets up for A4XX (ir3 leaves it to drivers from A5XX on) */
+   pdev->compiler->has_pvtmem = true;
+
    pdev->syncobj_type = vk_drm_syncobj_get_type(pdev->fd);
    pdev->sync_types[0] = &pdev->syncobj_type;
    pdev->sync_types[1] = NULL;
@@ -651,6 +655,8 @@ fd4vk_CreateDevice(VkPhysicalDevice physicalDevice,
    vk_device_set_drm_fd(&device->vk, pdev->fd);
    device->vk.command_buffer_ops = &fd4vk_cmd_buffer_ops;
    simple_mtx_init(&device->meta_lock, mtx_plain);
+   simple_mtx_init(&device->pvt_lock, mtx_plain);
+   util_dynarray_init(&device->pvt_old, NULL);
    simple_mtx_init(&device->submit_lock, mtx_plain);
    simple_mtx_init(&device->bda_lock, mtx_plain);
    list_inithead(&device->bda_mems);
@@ -697,7 +703,14 @@ fail_queues:
    fd_pipe_del(device->pipe);
 fail_device:
    if (device->pvt_bo)
-      fd_bo_del(device->pvt_bo);
+      for (unsigned i = 0; i < ARRAY_SIZE(device->pvt); i++)
+      if (device->pvt[i].bo)
+         fd_bo_del(device->pvt[i].bo);
+   util_dynarray_foreach (&device->pvt_old, struct fd_bo *, bo)
+      fd_bo_del(*bo);
+   util_dynarray_fini(&device->pvt_old);
+   simple_mtx_destroy(&device->pvt_lock);
+   fd_bo_del(device->pvt_bo);
    if (device->vsc_bo)
       fd_bo_del(device->vsc_bo);
    if (device->vsc_pipe_bo)
