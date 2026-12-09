@@ -92,6 +92,18 @@ lower_sample_pos(nir_builder *b, nir_intrinsic_instr *intr, void *data)
    case nir_intrinsic_load_sample_pos:
       nir_def_replace(&intr->def, sample_pos(b, nir_load_sample_id(b), samples));
       return true;
+   case nir_intrinsic_load_frag_coord: {
+      /* per-sample shading: at the sample, not the pixel center */
+      if (!per_sample)
+         return false;
+      b->cursor = nir_after_instr(&intr->instr);
+      nir_def *xy = nir_fadd(b, nir_ffloor(b, nir_trim_vector(b, &intr->def, 2)),
+                             sample_pos(b, nir_load_sample_id(b), samples));
+      nir_def *v = nir_vec4(b, nir_channel(b, xy, 0), nir_channel(b, xy, 1),
+                            nir_channel(b, &intr->def, 2), nir_channel(b, &intr->def, 3));
+      nir_def_rewrite_uses_after(&intr->def, v);
+      return true;
+   }
    case nir_intrinsic_interp_deref_at_sample:
    case nir_intrinsic_interp_deref_at_offset: {
       /* the offset from the pixel center */
