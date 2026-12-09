@@ -13,6 +13,7 @@
 #include <xf86drm.h>
 
 #include "fd4vk_private.h"
+#include "drm/freedreno_priv.h"
 
 #include "vk_android.h"
 
@@ -655,7 +656,8 @@ fd4vk_CreateDevice(VkPhysicalDevice physicalDevice,
    list_inithead(&device->bda_mems);
    device->pvt_bo = fd_bo_new(device->dev, 0x4000, 0, "vk pvt mem");
    device->vsc_bo = fd_bo_new(device->dev, 0x10000, 0, "vk vsc");
-   if (!device->pvt_bo || !device->vsc_bo) {
+   device->shader_heap = fd_bo_heap_new(device->dev, FD_BO_GPUREADONLY);
+   if (!device->pvt_bo || !device->vsc_bo || !device->shader_heap) {
       result = vk_error(device, VK_ERROR_OUT_OF_DEVICE_MEMORY);
       goto fail_device;
    }
@@ -700,6 +702,8 @@ fail_device:
       fd_bo_del(device->vsc_bo);
    if (device->vsc_pipe_bo)
       fd_bo_del(device->vsc_pipe_bo);
+   if (device->shader_heap)
+      fd_bo_heap_destroy(device->shader_heap);
    simple_mtx_destroy(&device->meta_lock);
    simple_mtx_destroy(&device->submit_lock);
    vk_device_finish(&device->vk);
@@ -726,6 +730,7 @@ fd4vk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
    fd_bo_del(device->vsc_bo);
    if (device->vsc_pipe_bo)
       fd_bo_del(device->vsc_pipe_bo);
+   fd_bo_heap_destroy(device->shader_heap);
    fd_pipe_del(device->pipe);
    simple_mtx_destroy(&device->meta_lock);
    simple_mtx_destroy(&device->submit_lock);

@@ -117,6 +117,8 @@ struct fd4vk_device {
 
    /* Shader private memory (VS, FS) and VSC buffers, as fd4_context */
    struct fd_bo *pvt_bo;
+   /* Shader binaries, suballocated from shared mapped blocks */
+   struct fd_bo_heap *shader_heap;
    struct fd_bo *vsc_bo;
    /* VSC buffers of binned passes, NULL if their allocation failed */
    struct fd_bo *vsc_pipe_bo;

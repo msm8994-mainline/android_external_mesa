@@ -8,6 +8,7 @@
  */
 
 #include "fd4vk_private.h"
+#include "drm/freedreno_priv.h"
 
 #include "util/format/u_format.h"
 #include "util/half_float.h"
@@ -871,8 +872,13 @@ fd4vk_variant_upload(struct fd4vk_device *device, struct ir3_shader_variant *v)
    /* Slack after the constant data: const loads go in groups of 4 vec4s,
     * and reading them straight from here needs no copy */
    const uint32_t slack = 1024;
-   struct fd_bo *bo = fd_bo_new(device->dev, v->info.size + slack,
-                                FD_BO_GPUREADONLY, "vk shader");
+   /* Sizes in 256-byte steps keep every binary 256-byte aligned */
+   uint32_t size = align(v->info.size + slack, 256);
+   struct fd_bo *bo = NULL;
+   if (size < FD_BO_HEAP_BLOCK_SIZE)
+      bo = fd_bo_heap_alloc(device->shader_heap, size, FD_BO_GPUREADONLY);
+   if (!bo)
+      bo = fd_bo_new(device->dev, size, FD_BO_GPUREADONLY, "vk shader");
    if (!bo)
       return false;
    memcpy(fd_bo_map(bo), v->bin, v->info.size);
