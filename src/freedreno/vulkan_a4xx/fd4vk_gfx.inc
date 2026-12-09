@@ -574,12 +574,25 @@ emit_program_impl(struct fd_ringbuffer *ring, const struct ir3_shader_variant *v
                      A4XX_HLSQ_CONTROL_2_REG_SAMPLEID_REGID(samp_id_regid) |
                      A4XX_HLSQ_CONTROL_2_REG_SAMPLEMASK_REGID(samp_mask_regid) |
                      A4XX_HLSQ_CONTROL_2_REG_FACEREGID(face_regid));
+   /* Per-sample shading: RB_RENDER_CONTROL2 below switches the pixel and
+    * centroid barycentrics to the sample ones, which HLSQ delivers through
+    * HLSQ_CONTROL_4_REG */
+   const bool sample_ij = msaa && (per_sample || fs->sample_shading);
+   uint32_t persp_sample = regid(63, 0), linear_sample = regid(63, 0);
+   if (sample_ij) {
+      persp_sample = ij_regid[IJ_PERSP_PIXEL] != regid(63, 0)
+                        ? ij_regid[IJ_PERSP_PIXEL] : ij_regid[IJ_PERSP_CENTROID];
+      linear_sample = ij_regid[IJ_LINEAR_PIXEL] != regid(63, 0)
+                         ? ij_regid[IJ_LINEAR_PIXEL] : ij_regid[IJ_LINEAR_CENTROID];
+   }
    OUT_RING(ring,
-            A4XX_HLSQ_CONTROL_3_REG_IJ_PERSP_PIXEL(ij_regid[IJ_PERSP_PIXEL]) |
-               A4XX_HLSQ_CONTROL_3_REG_IJ_LINEAR_PIXEL(ij_regid[IJ_LINEAR_PIXEL]) |
-               A4XX_HLSQ_CONTROL_3_REG_IJ_PERSP_CENTROID(ij_regid[IJ_PERSP_CENTROID]) |
-               A4XX_HLSQ_CONTROL_3_REG_IJ_LINEAR_CENTROID(ij_regid[IJ_LINEAR_CENTROID]));
-   OUT_RING(ring, 0x00fcfcfc);
+            A4XX_HLSQ_CONTROL_3_REG_IJ_PERSP_PIXEL(sample_ij ? regid(63, 0) : ij_regid[IJ_PERSP_PIXEL]) |
+               A4XX_HLSQ_CONTROL_3_REG_IJ_LINEAR_PIXEL(sample_ij ? regid(63, 0) : ij_regid[IJ_LINEAR_PIXEL]) |
+               A4XX_HLSQ_CONTROL_3_REG_IJ_PERSP_CENTROID(sample_ij ? regid(63, 0) : ij_regid[IJ_PERSP_CENTROID]) |
+               A4XX_HLSQ_CONTROL_3_REG_IJ_LINEAR_CENTROID(sample_ij ? regid(63, 0) : ij_regid[IJ_LINEAR_CENTROID]));
+   OUT_RING(ring, 0x00fc0000 |
+                     A4XX_HLSQ_CONTROL_4_REG_IJ_PERSP_SAMPLE(persp_sample) |
+                     A4XX_HLSQ_CONTROL_4_REG_IJ_LINEAR_SAMPLE(linear_sample));
 
    OUT_PKT0(ring, REG_A4XX_HLSQ_VS_CONTROL_REG, 5);
    OUT_RING(ring, A4XX_HLSQ_VS_CONTROL_REG_CONSTLENGTH(constlen[VS]) |
