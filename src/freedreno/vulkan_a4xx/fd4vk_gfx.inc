@@ -187,6 +187,7 @@ gfx_stage_to_nir(struct fd4vk_device *device, struct fd4vk_pipeline *pipeline,
    if (*result != VK_SUCCESS)
       return NULL;
 
+   NIR_PASS(_, nir, nir_lower_global_vars_to_local);
    NIR_PASS(_, nir, nir_lower_vars_to_ssa);
    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
       /* gl_PointCoord: a PNTC varying the VPC replaces (VARYING_PS_REPL),

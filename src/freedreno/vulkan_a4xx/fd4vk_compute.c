@@ -1109,6 +1109,7 @@ fd4vk_CreateComputePipelines(VkDevice _device, VkPipelineCache pipelineCache,
          break;
       }
 
+      NIR_PASS(_, nir, nir_lower_global_vars_to_local);
       NIR_PASS(_, nir, nir_lower_vars_to_ssa);
       NIR_PASS(_, nir, nir_lower_vars_to_explicit_types, nir_var_mem_shared,
                shared_var_info);
