@@ -93,6 +93,10 @@ struct fd4vk_pipeline {
     * elements follow it */
    uint32_t slot_base[MESA_VK_MAX_DESCRIPTOR_SETS][32];
    uint32_t ssbo_count;
+   /* The bindings of each set in the pipeline layout */
+   uint32_t binding_count[MESA_VK_MAX_DESCRIPTOR_SETS];
+   VkDescriptorType binding_type[MESA_VK_MAX_DESCRIPTOR_SETS][32];
+   uint32_t binding_elems[MESA_VK_MAX_DESCRIPTOR_SETS][32];
    /* UBO index of each (set, binding), likewise */
    uint32_t ubo_base[MESA_VK_MAX_DESCRIPTOR_SETS][32];
    uint32_t ubo_count;
@@ -1043,11 +1047,15 @@ pipeline_layout_init(struct fd4vk_pipeline *pipeline,
    for (uint32_t s = 0; s < layout->set_count; s++) {
       struct fd4vk_set_layout *sl = container_of(
          layout->set_layouts[s], struct fd4vk_set_layout, vk);
+      pipeline->binding_count[s] = 0;
       if (!layout->set_layouts[s])
          continue;
+      pipeline->binding_count[s] = sl->binding_count;
       for (uint32_t b = 0; b < sl->binding_count; b++) {
          VkDescriptorType type = sl->bindings[b].type;
          uint32_t count = sl->bindings[b].count;
+         pipeline->binding_type[s][b] = type;
+         pipeline->binding_elems[s][b] = count;
          pipeline->slot_base[s][b] = slot;
          pipeline->ubo_base[s][b] = ubo;
          pipeline->tex_base[s][b] = tex;
@@ -1472,6 +1480,17 @@ emit_immediates(struct fd_ringbuffer *ring, enum a4xx_state_block sb,
       OUT_RING(ring, i < (int)v->imm_state.count ? v->imm_state.values[i] : 0);
 }
 
+/* Elements of bound binding b of set s the pipeline can see: none when its
+ * layout lacks the binding */
+static uint32_t
+pipeline_binding_elems(const struct fd4vk_pipeline *pipeline, uint32_t s,
+                       uint32_t b, const struct fd4vk_set_binding *sb)
+{
+   if (b >= pipeline->binding_count[s] || pipeline->binding_type[s][b] != sb->type)
+      return 0;
+   return MIN2(sb->count, pipeline->binding_elems[s][b]);
+}
+
 /* The bound buffers of one kind, in the pipeline's slot order */
 static void
 gather_buffers(const struct fd4vk_desc_state *ds, struct fd4vk_pipeline *pipeline,
@@ -1487,7 +1506,8 @@ gather_buffers(const struct fd4vk_desc_state *ds, struct fd4vk_pipeline *pipelin
          const struct fd4vk_set_binding *sb = &set->layout->bindings[b];
          if (ubo ? !fd4vk_is_ubo(sb->type) : !fd4vk_is_ssbo(sb->type))
             continue;
-         for (uint32_t e = 0; e < sb->count; e++) {
+         const uint32_t elems = pipeline_binding_elems(pipeline, s, b, sb);
+         for (uint32_t e = 0; e < elems; e++) {
             uint32_t slot = (ubo ? pipeline->ubo_base[s][b]
                                  : pipeline->slot_base[s][b]) + e;
             if (slot >= count)
@@ -1696,7 +1716,8 @@ gather_textures(const struct fd4vk_desc_state *ds, struct fd4vk_pipeline *pipeli
          continue;
       for (uint32_t b = 0; b < set->layout->binding_count; b++) {
          const struct fd4vk_set_binding *sb = &set->layout->bindings[b];
-         for (uint32_t e = 0; e < sb->count; e++) {
+         const uint32_t elems = pipeline_binding_elems(pipeline, s, b, sb);
+         for (uint32_t e = 0; e < elems; e++) {
             const struct fd4vk_descriptor *d = &set->descs[sb->first + e];
             uint32_t i;
             uint32_t planes = pipeline->tex_planes[s][b];
