@@ -3794,8 +3794,10 @@ fd4vk_CmdBlitImage2(VkCommandBuffer commandBuffer,
          if (dst3d) {
             int32_t dz0 = MIN2(b->dstOffsets[0].z, b->dstOffsets[1].z);
             dl = dz0 + l;
-            /* nearest source slice for this destination slice */
-            float t = (l + 0.5f) / layers;
+            /* nearest source slice for this destination slice, measured
+             * from dstOffsets[0], so a reversed range mirrors in z */
+            float t = (dl + 0.5f - b->dstOffsets[0].z) /
+                      (float)(b->dstOffsets[1].z - b->dstOffsets[0].z);
             float sz = b->srcOffsets[0].z +
                        t * (b->srcOffsets[1].z - b->srcOffsets[0].z);
             sl = src3d ? (uint32_t)CLAMP(sz, 0, src->vk.extent.depth - 1)
