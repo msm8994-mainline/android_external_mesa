@@ -474,7 +474,9 @@ fd4vk_plane_layout(struct fd4vk_image *image, struct fdl_layout *l,
    for (uint32_t level = 0; level < image->vk.mip_levels; level++) {
       struct fdl_slice *slice = &l->slices[level];
       uint32_t pitch = fdl_pitch(l, level);
-      uint32_t nblocksy = util_format_get_nblocksy(format, height);
+      /* An even number of rows: multisampled GMEM stores and resolves
+       * write rows in pairs */
+      uint32_t nblocksy = align(util_format_get_nblocksy(format, height), 2);
 
       slice->offset = size;
       if (image->vk.image_type == VK_IMAGE_TYPE_3D && level > 1 &&
